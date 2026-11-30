@@ -112,6 +112,10 @@ use crate::tx_builder::{
 };
 use crate::tx_wait::{TxWaitError, wait_for_finalized};
 
+pub mod offline;
+
+use offline::{JournaledTx, PublishJournal};
+
 // ── Public types ─────────────────────────────────────────────────────────────
 
 /// Stages of the V2 ingest pipeline. Used in [`IngestOutcome`] for
@@ -1431,6 +1435,13 @@ where
 
     /// Run the full S0–S6 pipeline against `path`.
     pub async fn run(&self, path: &Path) -> IngestOutcome {
+        self.run_with(path, None).await
+    }
+
+    /// [`Self::run`]. With a `journal` ([`Self::publish_prepared`]), the
+    /// input must chunk to the journal's root, and each transaction is
+    /// recorded in the journal before it is broadcast.
+    async fn run_with(&self, path: &Path, journal: Option<&PublishJournal>) -> IngestOutcome {
         // ── R=0 preflight (#33) ────────────────────────────────────
         // Mirror of `main.rs::run_ingest_v2` Preflight A, positioned as a
         // structural guarantee at the pipeline boundary: if the
@@ -1488,6 +1499,22 @@ where
         // ── S1a ────────────────────────────────────────────────────
         // Refuse before registering unless every archive the file would
         // be assigned to is reachable. No tx is sent on failure.
+        if let Some(journal) = journal
+            && manifest.merkle_root != journal.merkle_root()
+        {
+            let source = anyhow::anyhow!(
+                "publish: the payload chunks to root 0x{} but the prepared directory \
+                 records 0x{}: the payload changed after it was checked. Nothing was sent.",
+                hex::encode(manifest.merkle_root),
+                hex::encode(journal.merkle_root()),
+            );
+            return IngestOutcome::Failed {
+                stage: IngestStage::Register,
+                manifest: Some(manifest),
+                source,
+            };
+        }
+
         if let Err(e) = self
             .s1a_require_archives(&manifest.merkle_root, manifest.chunk_count)
             .await
@@ -1502,7 +1529,7 @@ where
         // ── S1 ─────────────────────────────────────────────────────
         // Public path: stored == plaintext, visibility = 0, no recipients.
         let (register_tx_hash, register_height) = match self
-            .s1_register_pending(&manifest, manifest.total_size_bytes, 0, vec![])
+            .s1_register_pending(&manifest, manifest.total_size_bytes, 0, vec![], journal)
             .await
         {
             Ok(pair) => pair,
@@ -1644,7 +1671,8 @@ where
         };
 
         // ── S5 ─────────────────────────────────────────────────────
-        let (activate_tx_hash, activate_height) = match self.s5_activate(&merkle_root).await {
+        let activated = self.s5_activate(&merkle_root, journal).await;
+        let (activate_tx_hash, activate_height) = match activated {
             Ok(pair) => pair,
             Err(e) => {
                 return IngestOutcome::PendingNeedsAction {
@@ -1783,6 +1811,7 @@ where
                 stored_size_bytes,
                 1, // visibility = Private
                 initial_access,
+                None,
             )
             .await
         {
@@ -1917,7 +1946,7 @@ where
         };
 
         // ── S5 ─────────────────────────────────────────────────────
-        let (activate_tx_hash, activate_height) = match self.s5_activate(&merkle_root).await {
+        let (activate_tx_hash, activate_height) = match self.s5_activate(&merkle_root, None).await {
             Ok(pair) => pair,
             Err(e) => {
                 return IngestOutcome::PendingNeedsAction {
@@ -2013,7 +2042,36 @@ where
         stored_size_bytes: u64,
         visibility: u8,
         initial_access: Vec<crate::tx_builder::AccessEntryV2Mirror>,
+        journal: Option<&PublishJournal>,
     ) -> Result<(String, u64)> {
+        if let Some(journal) = journal {
+            let build = |nonce: u64| {
+                build_register_file_pending_v2_tx(
+                    &self.signing_key_seed,
+                    self.params.chain_id,
+                    nonce,
+                    self.params.fee_per_tx,
+                    manifest.merkle_root,
+                    manifest.total_size_bytes,
+                    stored_size_bytes,
+                    manifest.chunk_count,
+                    self.params.fee_deposit,
+                    visibility,
+                    initial_access.clone(),
+                )
+            };
+            let (tx_hash, height) = self
+                .submit_journaled(journal, JournaledTx::Register, build)
+                .await
+                .map_err(offline::SubmitError::into_registration_error)?;
+            info!(
+                tx_hash,
+                height,
+                root = %hex::encode(manifest.merkle_root),
+                "RegisterFilePendingV2 finalized"
+            );
+            return Ok((tx_hash, height));
+        }
         let nonce = self.rpc.get_nonce(&self.my_addr_base58).await?;
         let tx_hex = build_register_file_pending_v2_tx(
             &self.signing_key_seed,
@@ -2552,7 +2610,26 @@ where
         }
     }
 
-    async fn s5_activate(&self, merkle_root: &[u8; 32]) -> Result<(String, u64)> {
+    async fn s5_activate(
+        &self,
+        merkle_root: &[u8; 32],
+        journal: Option<&PublishJournal>,
+    ) -> Result<(String, u64)> {
+        if let Some(journal) = journal {
+            let build = |nonce: u64| {
+                build_activate_file_v2_tx(
+                    &self.signing_key_seed,
+                    self.params.chain_id,
+                    nonce,
+                    self.params.fee_per_tx,
+                    *merkle_root,
+                )
+            };
+            return self
+                .submit_journaled(journal, JournaledTx::Activate, build)
+                .await
+                .map_err(offline::SubmitError::into_error);
+        }
         let nonce = self.rpc.get_nonce(&self.my_addr_base58).await?;
         let tx_hex = build_activate_file_v2_tx(
             &self.signing_key_seed,
@@ -2595,6 +2672,17 @@ where
     // the wrong file for the recorded root. Never auto-recoverable.
 
     pub async fn resume(&self, merkle_root: [u8; 32], file_path: &Path) -> IngestOutcome {
+        self.resume_with(merkle_root, file_path, None).await
+    }
+
+    /// [`Self::resume`]. With a `journal` ([`Self::publish_prepared`]), the
+    /// activation is recorded in the journal before it is broadcast.
+    async fn resume_with(
+        &self,
+        merkle_root: [u8; 32],
+        file_path: &Path,
+        journal: Option<&PublishJournal>,
+    ) -> IngestOutcome {
         // ── R=0 preflight (#33) ────────────────────────────────────
         // Resume never emits a S1 RegisterFilePendingV2 (that already
         // happened on the original ingest), but it does drive S2/S3
@@ -3100,7 +3188,8 @@ where
         };
 
         // S5 activate.
-        let (activate_tx_hash, activate_height) = match self.s5_activate(&merkle_root).await {
+        let activated = self.s5_activate(&merkle_root, journal).await;
+        let (activate_tx_hash, activate_height) = match activated {
             Ok(pair) => pair,
             Err(e) => {
                 return IngestOutcome::PendingNeedsAction {

@@ -7,6 +7,9 @@ in [`docs/reference/chain-compat.md`](docs/reference/chain-compat.md).
 
 ## [Unreleased]
 
+### Added
+- **Prepare offline, publish later, for Public files (SNIP #57 item 2).** `sum_node::client::prepare_offline` (or `PreparedPublic::create_from_file` / `create_from_bytes`) chunks the input into a new directory with no network and no key: `prepared.json`, `manifest.cbor` and a copy of the payload. The same contents and file name give byte-identical files and the same merkle root. `IngestPipeline::publish_prepared` publishes the directory later and is restart-safe: it reads the chain first (a Pending row of this account is resumed, pushing only the chunks the chain reports missing; an Active row sends nothing), and records each signed transaction in the directory's journal before broadcasting it, so a later call settles the recorded transaction by its chain status instead of signing again. No registration or activation is signed while an earlier one could still execute. Private files and signing at preparation time are not supported. Guide: [`docs/client/offline.md`](docs/client/offline.md).
+
 ## [0.4.0-rc6] - 2026-11-24
 
 Release candidate after `v0.4.0-rc5` (2026-11-06), carrying every change merged since then. Prebuilt binaries are Linux x86_64 and, new in this release, Linux aarch64 (static `aarch64-unknown-linux-musl`); every other platform builds from source ([`docs/compatibility/platform-support.md`](docs/compatibility/platform-support.md)).

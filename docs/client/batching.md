@@ -187,5 +187,5 @@ file:
 
 - Several roots in one registration, or a member-level index on
   chain. Either would need a chain change.
-- Preparing a file offline and publishing it later (SNIP #57 item 2);
-  see [`library.md`](library.md), "Not covered".
+- Preparing a Private file offline (SNIP #57 item 2); Public files: see
+  [`offline.md`](offline.md).
