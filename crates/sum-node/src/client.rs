@@ -15,6 +15,13 @@
 //!   file by merkle root, routed by the chain's V2 row exactly as
 //!   `sum-node download` routes it, and return a [`Downloaded`] report that
 //!   carries the manifest.
+//! * **Prepare offline, publish later** (Public files). [`prepare_offline`]
+//!   chunks the input into a directory without a network or a key, and
+//!   always gives the same bytes and merkle root for the same input.
+//!   [`IngestPipeline::publish_prepared`] publishes that directory later.
+//!   It is restart-safe: after any interruption, the same call resumes from
+//!   the chain's state and the directory's journal, without sending a
+//!   transaction twice. The guide is `docs/client/offline.md`.
 //!
 //! Byte-slice ingest and byte download are staged through a temporary file,
 //! because the pipeline memory-maps its input and the download orchestrators
@@ -83,6 +90,7 @@ use crate::runtime_params::RuntimeChainParams;
 
 pub use crate::download::DownloadResult;
 pub use crate::download_route::DownloadPath;
+pub use crate::ingest_v2::offline::{PREPARED_FORMAT, PREPARED_VERSION, PreparedPublic};
 pub use crate::ingest_v2::{
     IngestExitStatus, IngestOutcome, IngestParams, IngestParamsDefaults, IngestPipeline,
     IngestStage, MapPeerResolver, PrivateIngestSpec, PrivateRecipient, RegistrationTx, RootOnChain,
@@ -187,6 +195,24 @@ where
     }
 }
 
+/// Prepare a Public file for publishing later: chunk `input` and write it to
+/// the new directory `dir`, with no network and no key. Publish it with
+/// [`IngestPipeline::publish_prepared`], on this machine or another.
+///
+/// The same input (contents and file name) gives byte-identical files and
+/// the same merkle root. A `Path` input is copied into `dir`. `dir` must not
+/// exist, be an empty directory, or already hold this same preparation, in
+/// which case that one is returned. Empty input is refused. See
+/// [`PreparedPublic`].
+pub fn prepare_offline(input: IngestInput<'_>, dir: &Path) -> Result<PreparedPublic> {
+    match input {
+        IngestInput::Path(path) => PreparedPublic::create_from_file(path, dir),
+        IngestInput::Bytes { file_name, data } => {
+            PreparedPublic::create_from_bytes(file_name, data, dir)
+        }
+    }
+}
+
 /// In-memory input written to a temporary file. The directory, and the file
 /// in it, are removed when this is dropped.
 struct StagedBytes {
@@ -237,7 +263,7 @@ fn write_private_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
 /// `file_name` becomes a path component inside the staging directory, so it
 /// must be exactly one normal component: anything else could name a file
 /// outside it, or change the manifest's `file_name`.
-fn check_file_name(file_name: &str) -> Result<()> {
+pub(crate) fn check_file_name(file_name: &str) -> Result<()> {
     let mut components = Path::new(file_name).components();
     match (components.next(), components.next()) {
         (Some(Component::Normal(name)), None) if name == OsStr::new(file_name) => Ok(()),
