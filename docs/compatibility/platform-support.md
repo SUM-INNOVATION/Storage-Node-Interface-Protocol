@@ -63,7 +63,7 @@ Validated on mainnet (`v0.4.0-rc3` bring-up: three archive nodes
 on Hetzner CX21 VPSs, first Public V2 round-trip byte-identical).
 
 **Linux x86_64 has a prebuilt tarball**, and so does **Linux
-aarch64** in releases tagged after `v0.4.0-rc5`. These are the only
+aarch64** from `v0.4.0-rc6`. These are the only
 cells in the matrix with prebuilts. See
 [`INSTALL.md`](../getting-started/install.md) for both the manual-verify path
 (download, check SHA256, extract, move binaries) and the
@@ -81,7 +81,7 @@ source "$HOME/.cargo/env"
 # Clone + build at the current release-candidate tag.
 git clone https://github.com/SUM-INNOVATION/Storage-Node-Interface-Protocol.git
 cd Storage-Node-Interface-Protocol
-git checkout v0.4.0-rc5            # or <latest-release-candidate-tag>
+git checkout v0.4.0-rc6            # or <latest-release-candidate-tag>
 make release-check
 ```
 
@@ -107,7 +107,9 @@ calls that same lane and packages its binaries as
 `arm64` → `linux-aarch64`). The binaries need no libc on the host.
 The draft's assets are checked on a GitHub-hosted arm64 runner before
 publication; a run on the target aarch64 hardware is a separate
-acceptance step (#58).
+acceptance step (#58). The first release with the aarch64 tarball is
+[`v0.4.0-rc6`](https://github.com/SUM-INNOVATION/Storage-Node-Interface-Protocol/releases/tag/v0.4.0-rc6), a pre-release whose draft assets
+were verified on `ubuntu-22.04`, `ubuntu-24.04` and `ubuntu-24.04-arm`.
 
 For the full mainnet archive bring-up flow see
 [`MAINNET-BRINGUP.md`](../operator/mainnet-bringup.md).
@@ -175,7 +177,7 @@ source "$HOME/.cargo/env"
 
 git clone https://github.com/SUM-INNOVATION/Storage-Node-Interface-Protocol.git
 cd Storage-Node-Interface-Protocol
-git checkout v0.4.0-rc5            # or <latest-release-candidate-tag>
+git checkout v0.4.0-rc6            # or <latest-release-candidate-tag>
                                    # Replace with `v0.4.0` once the final tag exists.
 make release-check
 
@@ -217,7 +219,7 @@ source "$HOME/.cargo/env"
 
 git clone https://github.com/SUM-INNOVATION/Storage-Node-Interface-Protocol.git
 cd Storage-Node-Interface-Protocol
-git checkout v0.4.0-rc5            # or <latest-release-candidate-tag>
+git checkout v0.4.0-rc6            # or <latest-release-candidate-tag>
                                    # Replace with `v0.4.0` once the final tag exists.
 make release-check
 
@@ -312,7 +314,7 @@ These items are deliberately deferred. Re-evaluate at the
   build from source at the matching tag. The full signing
   workstream is deferred to `v0.5.x`.
 - **Prebuilt distribution beyond Linux.** `v0.4.x` ships Linux
-  x86_64 and (after `v0.4.0-rc5`) Linux aarch64 tarballs only. A
+  x86_64 and (from `v0.4.0-rc6`) Linux aarch64 tarballs only. A
   macOS arm64 prebuilt is a candidate for `v0.4.1+` once its
   per-cell promotion criteria clear. Homebrew, winget, scoop,
   deb/rpm packaging is a `v0.5.x+` workstream.
