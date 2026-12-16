@@ -19,22 +19,32 @@
 #   2. every curve25519-dalek in Cargo.lock is either >= 5.1.0 or the reviewed
 #      4.1.3 (checksum pinned), and the reviewed copy is still there.
 #   3. rust-toolchain.toml selects the stable channel ("stable" or a release
-#      number), and the rustc this checkout resolves is a stable release.
-#   4. nothing sets a curve25519_dalek_backend cfg, a target-cpu or a target
-#      feature: not .cargo/config*, not RUSTFLAGS in the environment, and not
-#      the build paths below.
-#   5. the build paths install only stable toolchains: every `toolchain:` and
+#      number), and the rustc on PATH is a stable release.
+#   4. cargo compiles with that rustc: no RUSTC, CARGO_BUILD_RUSTC or rustc
+#      wrapper is set in the environment, no cargo configuration file cargo
+#      reads for this tree (.cargo/config[.toml] here and in every parent
+#      directory, and in CARGO_HOME) sets build.rustc or a rustc wrapper, and
+#      no build path names one.
+#   5. nothing sets a curve25519_dalek_backend cfg, a target-cpu or a target
+#      feature: not those cargo configuration files, not RUSTFLAGS or
+#      CARGO_TARGET_<triple>_RUSTFLAGS in the environment, and not the build
+#      paths below.
+#   6. the build paths install only stable toolchains: every `toolchain:` and
 #      `--default-toolchain` value is "stable" or a release number, and none
 #      of them names nightly, beta or RUSTUP_TOOLCHAIN.
-# Remove the exception, this script, its self-test and its make target once
-# Cargo.lock holds no curve25519-dalek below 5.1.0.
+# Both release builds run it before compiling: `make release-check` (linux
+# x86_64) and the aarch64-musl lane.
+# Remove the exception, this script, its self-test, its make target and its
+# step in aarch64-musl.yml once Cargo.lock holds no curve25519-dalek below
+# 5.1.0.
 #
-# POSIX sh; needs awk, grep, sed and rustc.
+# POSIX sh (also BusyBox); needs awk, grep, sed, tr and rustc.
 # Run: scripts/check-curve25519-dalek-exception.sh
 # CURVE_GUARD_ROOT=<dir> checks another tree (used by the self-test).
 set -u
 ROOT="${CURVE_GUARD_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}"
 cd "$ROOT" || { echo "::error::RUSTSEC-2026-0620 guard: cannot enter $ROOT"; exit 1; }
+ROOT="$(pwd)"
 
 ADV=RUSTSEC-2026-0620
 LOCK=Cargo.lock
@@ -56,6 +66,10 @@ scripts/local-mirror-e2e.sh"
 FLAG_TOKENS='curve25519_dalek_backend|target-cpu|target-feature|avx512'
 # Tokens that would move a build off a stable toolchain.
 TOOLCHAIN_TOKENS='(^|[^A-Za-z])(nightly|beta)([^A-Za-z]|$)|RUSTUP_TOOLCHAIN|rustup (default|override)'
+# Tokens that would make cargo compile with another compiler.
+COMPILER_TOKENS='(^|[^A-Za-z0-9_])(RUSTC|RUSTC_WRAPPER|RUSTC_WORKSPACE_WRAPPER|CARGO_BUILD_RUSTC|CARGO_BUILD_RUSTC_WRAPPER|CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER)[[:space:]]*[:=]|build\.rustc|--config'
+# The compiler keys of a cargo configuration file ([build] or dotted).
+CONFIG_COMPILER_KEYS='^[[:space:]]*(build\.)?(rustc|rustc-wrapper|rustc-workspace-wrapper)[[:space:]]*='
 # A stable toolchain name: the channel, or a release number.
 STABLE_NAME='^(stable|[0-9]+\.[0-9]+(\.[0-9]+)?)$'
 
@@ -70,7 +84,30 @@ code_of() { grep -v '^[[:space:]]*#' "$1"; }
 ignored_in() { grep -Eq "^[[:space:]]*\"$ADV\",?[[:space:]]*(#.*)?\$" "$1" 2>/dev/null; }
 
 # ver_ge A B: release version A >= B (numeric major.minor.patch).
-ver_ge() { [ "$(printf '%s\n%s\n' "$2" "$1" | sort -t. -k1,1n -k2,2n -k3,3n | head -n1)" = "$2" ]; }
+ver_ge() {
+  awk -v a="$1" -v b="$2" 'BEGIN {
+    split(a, x, "."); split(b, y, ".")
+    for (i = 1; i <= 3; i++) { if (x[i] + 0 > y[i] + 0) exit 0; if (x[i] + 0 < y[i] + 0) exit 1 }
+    exit 0 }'
+}
+
+# Every cargo configuration file cargo reads for a build in this tree:
+# .cargo/config and .cargo/config.toml here and in each parent directory,
+# then in CARGO_HOME (default $HOME/.cargo). One path per line.
+cargo_config_files() {
+  d="$ROOT"
+  while :; do
+    for f in "$d/.cargo/config" "$d/.cargo/config.toml"; do
+      [ -f "$f" ] && printf '%s\n' "$f"
+    done
+    [ "$d" = / ] && break
+    d="$(dirname "$d")"
+  done
+  h="${CARGO_HOME:-${HOME:-/nonexistent}/.cargo}"
+  for f in "$h/config" "$h/config.toml"; do
+    [ -f "$f" ] && printf '%s\n' "$f"
+  done
+}
 
 [ -f "$LOCK" ] || { echo "::error::$ADV guard: $LOCK missing in $ROOT"; exit 1; }
 
@@ -78,7 +115,7 @@ ver_ge() { [ "$(printf '%s\n%s\n' "$2" "$1" | sort -t. -k1,1n -k2,2n -k3,3n | he
 if ignored_in "$AUDIT"; then
   ok "$ADV is ignored in $AUDIT"
 else
-  fail "$ADV is not ignored in $AUDIT; if the exception was removed, delete this guard and its make target"
+  fail "$ADV is not ignored in $AUDIT; if the exception was removed, delete this guard, its make target and its aarch64-musl.yml step"
 fi
 if [ -f "$DENY" ] && ! ignored_in "$DENY"; then
   fail "$DENY exists but does not list $ADV; keep it identical to $AUDIT"
@@ -106,10 +143,10 @@ for c in $(printf '%s\n' "$copies" | tr ' ' '@'); do
   fi
 done
 if [ "$reviewed" = 0 ]; then
-  fail "the reviewed curve25519-dalek $REVIEWED_VERSION has left $LOCK; remove the $ADV exception, this guard and its make target"
+  fail "the reviewed curve25519-dalek $REVIEWED_VERSION has left $LOCK; remove the $ADV exception, this guard, its make target and its aarch64-musl.yml step"
 fi
 
-# (3) the stable channel, and a stable rustc.
+# (3) the stable channel, and a stable rustc on PATH.
 channel="$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/ {print $2; exit}' "$TOOLCHAIN_FILE" 2>/dev/null)"
 if printf '%s' "$channel" | grep -Eq "$STABLE_NAME"; then
   ok "$TOOLCHAIN_FILE selects stable (\"$channel\")"
@@ -117,9 +154,9 @@ if printf '%s' "$channel" | grep -Eq "$STABLE_NAME"; then
     release="$(printf '%s\n' "$vv" | sed -n 's/^release: //p')"
     first="$(printf '%s\n' "$vv" | head -n1)"
     if printf '%s' "$release" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' && ! printf '%s' "$first" | grep -Eq 'nightly|beta|dev'; then
-      ok "rustc in use is a stable release ($first)"
+      ok "rustc on PATH is a stable release ($first)"
     else
-      fail "rustc in use is \"$first\" (release \"$release\"), not a stable release"
+      fail "rustc on PATH is \"$first\" (release \"$release\"), not a stable release"
     fi
   else
     fail "cannot run rustc to confirm a stable toolchain"
@@ -128,18 +165,37 @@ else
   fail "$TOOLCHAIN_FILE channel is \"$channel\", not stable"
 fi
 
-# (4) no backend, CPU or target-feature override in cargo config or the environment.
-for f in .cargo/config .cargo/config.toml; do
-  [ -f "$f" ] || continue
-  hits="$(code_of "$f" | grep -En "rustflags|$FLAG_TOKENS" || true)"
-  if [ -z "$hits" ]; then
-    ok "$f sets no rustflags, backend cfg, target-cpu or target feature"
-  else
-    fail "$f sets compiler flags: $(printf '%s' "$hits" | head -n3 | tr '\n' ' ')"
-  fi
-done
+# (4) cargo compiles with that rustc: no compiler override in the environment.
 before=$failures
-for var in RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS; do
+for var in RUSTC CARGO_BUILD_RUSTC RUSTC_WRAPPER CARGO_BUILD_RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER; do
+  val="$(printenv "$var" 2>/dev/null || true)"
+  [ -z "$val" ] || fail "$var is set ($val); cargo would compile with it instead of the rustc checked above"
+done
+[ "$failures" = "$before" ] && ok "no RUSTC, CARGO_BUILD_RUSTC or rustc wrapper is set in this environment"
+
+# (4, 5) every cargo configuration file cargo reads for this tree.
+configs="$(cargo_config_files)"
+if [ -z "$configs" ]; then
+  ok "no cargo configuration file applies to this tree"
+fi
+printf '%s\n' "$configs" | while IFS= read -r f; do
+  [ -n "$f" ] || continue
+  hits="$(code_of "$f" | grep -En "$CONFIG_COMPILER_KEYS" || true)"
+  [ -z "$hits" ] || echo "::error::$ADV guard: $f sets the compiler cargo uses: $(printf '%s' "$hits" | head -n3 | tr '\n' ' ')"
+  hits="$(code_of "$f" | grep -En "rustflags|$FLAG_TOKENS" || true)"
+  [ -z "$hits" ] || echo "::error::$ADV guard: $f sets compiler flags: $(printf '%s' "$hits" | head -n3 | tr '\n' ' ')"
+done > "${TMPDIR:-/tmp}/curve-guard-config.$$"
+n_cfg="$(grep -c '^::error::' "${TMPDIR:-/tmp}/curve-guard-config.$$" || true)"
+cat "${TMPDIR:-/tmp}/curve-guard-config.$$"
+rm -f "${TMPDIR:-/tmp}/curve-guard-config.$$"
+failures=$((failures + n_cfg))
+if [ -n "$configs" ] && [ "$n_cfg" = 0 ]; then
+  ok "the cargo configuration files for this tree ($(printf '%s' "$configs" | tr '\n' ' ')) set no compiler, rustc wrapper, rustflags, backend cfg, target-cpu or target feature"
+fi
+
+# (5) no backend, CPU or target-feature flag in the environment.
+before=$failures
+for var in RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS $(env | sed -n 's/^\(CARGO_TARGET_[A-Za-z0-9_]*_RUSTFLAGS\)=.*/\1/p'); do
   val="$(printenv "$var" 2>/dev/null || true)"
   if printf '%s' "$val" | grep -Eq "$FLAG_TOKENS"; then
     fail "$var in this environment sets a backend cfg, target-cpu or target feature: $val"
@@ -147,13 +203,15 @@ for var in RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS; do
 done
 [ "$failures" = "$before" ] && ok "RUSTFLAGS in this environment set no backend cfg, target-cpu or target feature"
 
-# (4, 5) the build paths: no flag override, stable toolchains only.
+# (4, 5, 6) the build paths: no compiler override, no flag override, stable toolchains only.
 before=$failures
 for f in $BUILD_PATHS; do
   if [ ! -f "$f" ]; then
     fail "build path $f is missing; re-review the list in this script"
     continue
   fi
+  hits="$(code_of "$f" | grep -En -- "$COMPILER_TOKENS" || true)"
+  [ -z "$hits" ] || fail "$f names a compiler override: $(printf '%s' "$hits" | head -n3 | tr '\n' ' ')"
   hits="$(code_of "$f" | grep -En "$FLAG_TOKENS" || true)"
   [ -z "$hits" ] || fail "$f sets a backend cfg, target-cpu or target feature: $(printf '%s' "$hits" | head -n3 | tr '\n' ' ')"
   hits="$(code_of "$f" | grep -En "$TOOLCHAIN_TOKENS" || true)"
@@ -164,7 +222,7 @@ for f in $BUILD_PATHS; do
     printf '%s' "$t" | grep -Eq "$STABLE_NAME" || fail "$f installs toolchain \"$t\", not stable or a release number"
   done
 done
-[ "$failures" = "$before" ] && ok "the build paths set no backend cfg, target-cpu or target feature, and install only stable toolchains"
+[ "$failures" = "$before" ] && ok "the build paths name no compiler override, set no backend cfg, target-cpu or target feature, and install only stable toolchains"
 
 if [ "$failures" -ne 0 ]; then
   echo "$ADV guard: $failures check(s) failed"

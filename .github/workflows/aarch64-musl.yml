@@ -67,6 +67,8 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'rust-toolchain.toml'
+      - '.cargo/audit.toml'
+      - 'scripts/check-curve25519-dalek-exception.sh'
       - '.github/workflows/aarch64-musl.yml'
   pull_request:
     paths:
@@ -74,6 +76,8 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'rust-toolchain.toml'
+      - '.cargo/audit.toml'
+      - 'scripts/check-curve25519-dalek-exception.sh'
       - '.github/workflows/aarch64-musl.yml'
 
 concurrency:
@@ -113,6 +117,9 @@ jobs:
           apk info -v 2>/dev/null | grep -E '^(musl|gcc|openssl-libs-static)-[0-9]' || true
           rustc -vV
           cargo -V
+          # RUSTSEC-2026-0620 exception (.cargo/audit.toml): stop before
+          # compiling unless its conditions hold in this container.
+          sh scripts/check-curve25519-dalek-exception.sh
 
           cargo build --release --locked -p sum-node --target "$TARGET"
           cargo test --release --locked -p sum-node --bin e2e-helper --target "$TARGET"
