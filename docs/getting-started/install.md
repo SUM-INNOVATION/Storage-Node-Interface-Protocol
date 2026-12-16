@@ -8,8 +8,8 @@ manual-verify path first** — the curl-pipe-sh one-liner is a
 convenience that does the same steps, but you should understand
 what it does before piping arbitrary scripts into your shell.
 
-> Prebuilt binaries are published for **Linux x86_64** and, in
-> releases tagged after `v0.4.0-rc5`, for **Linux aarch64** (a static
+> Prebuilt binaries are published for **Linux x86_64** and, from
+> `v0.4.0-rc6`, for **Linux aarch64** (a static
 > `aarch64-unknown-linux-musl` build that needs no libc on the host).
 > `v0.4.0-rc5` and earlier carry Linux x86_64 only. Every other
 > supported platform cell builds from source. See
@@ -18,12 +18,12 @@ what it does before piping arbitrary scripts into your shell.
 ## Manual-verify path (recommended for first install)
 
 For a target version `vX.Y.Z` or `vX.Y.Z-rcN` (here the current pre-release,
-[`v0.4.0-rc5`](https://github.com/SUM-INNOVATION/Storage-Node-Interface-Protocol/releases/tag/v0.4.0-rc5);
+[`v0.4.0-rc6`](https://github.com/SUM-INNOVATION/Storage-Node-Interface-Protocol/releases/tag/v0.4.0-rc6);
 the final `v0.4.0` has not been released yet):
 
 ```bash
-VERSION=v0.4.0-rc5
-PLATFORM=linux-x86_64      # or linux-aarch64, for releases after v0.4.0-rc5
+VERSION=v0.4.0-rc6
+PLATFORM=linux-x86_64      # or linux-aarch64 (v0.4.0-rc6 and later)
 BASE=https://github.com/SUM-INNOVATION/Storage-Node-Interface-Protocol/releases/download/${VERSION}
 
 # 1. Download the tarball and checksums.
@@ -65,22 +65,22 @@ The install script attached to each release performs the same
 steps. It requires you to pass `--version` explicitly — there is
 no implicit "latest." The script picks the Linux x86_64 or Linux
 aarch64 tarball from `uname -m`, refuses every other platform, and
-does not invoke `sudo` itself. (The `v0.4.0-rc5` installer accepts
+does not invoke `sudo` itself. (Installers before `v0.4.0-rc6` accept
 Linux x86_64 only.)
 
 User-local install (default `$HOME/.local/bin`):
 
 ```bash
-curl -fsSL https://github.com/SUM-INNOVATION/Storage-Node-Interface-Protocol/releases/download/v0.4.0-rc5/install.sh \
-    | sh -s -- --version v0.4.0-rc5
+curl -fsSL https://github.com/SUM-INNOVATION/Storage-Node-Interface-Protocol/releases/download/v0.4.0-rc6/install.sh \
+    | sh -s -- --version v0.4.0-rc6
 ```
 
 System-wide install (user-supplied sudo, the script does not
 auto-elevate):
 
 ```bash
-curl -fsSL https://github.com/SUM-INNOVATION/Storage-Node-Interface-Protocol/releases/download/v0.4.0-rc5/install.sh \
-    | sudo sh -s -- --version v0.4.0-rc5 --prefix /usr/local
+curl -fsSL https://github.com/SUM-INNOVATION/Storage-Node-Interface-Protocol/releases/download/v0.4.0-rc6/install.sh \
+    | sudo sh -s -- --version v0.4.0-rc6 --prefix /usr/local
 ```
 
 What the script does, in order:
@@ -125,7 +125,7 @@ source "$HOME/.cargo/env"
 
 git clone https://github.com/SUM-INNOVATION/Storage-Node-Interface-Protocol.git
 cd Storage-Node-Interface-Protocol
-git checkout v0.4.0-rc5        # or target release tag
+git checkout v0.4.0-rc6        # or target release tag
 make release-check
 ```
 

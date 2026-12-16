@@ -40,15 +40,15 @@ planned for `v0.4.x`, see
 
 ## Install
 
-Prebuilt binaries are published for **Linux x86_64**. Releases tagged
-after `v0.4.0-rc5` also carry a **Linux aarch64** tarball (a static
+Prebuilt binaries are published for **Linux x86_64** and, from
+`v0.4.0-rc6`, for **Linux aarch64** (a static
 `aarch64-unknown-linux-musl` build). Every other supported platform
 builds from source — see
 [`docs/getting-started/install.md`](docs/getting-started/install.md)
 for both paths.
 
 The current release is the pre-release
-[`v0.4.0-rc5`](https://github.com/SUM-INNOVATION/Storage-Node-Interface-Protocol/releases/tag/v0.4.0-rc5).
+[`v0.4.0-rc6`](https://github.com/SUM-INNOVATION/Storage-Node-Interface-Protocol/releases/tag/v0.4.0-rc6).
 The final `v0.4.0` has not been released yet, so install the release
 candidate. Releases are checksummed (`SHA256SUMS`), not signed.
 
@@ -57,15 +57,15 @@ The recommended first install is the manual-verify path (download
 convenience script is:
 
 ```bash
-curl -fsSL https://github.com/SUM-INNOVATION/Storage-Node-Interface-Protocol/releases/download/v0.4.0-rc5/install.sh \
-    | sh -s -- --version v0.4.0-rc5
+curl -fsSL https://github.com/SUM-INNOVATION/Storage-Node-Interface-Protocol/releases/download/v0.4.0-rc6/install.sh \
+    | sh -s -- --version v0.4.0-rc6
 ```
 
 The script installs `sum-node` and `e2e-helper` into
 `$HOME/.local/bin` by default. It picks the tarball for the host's
 architecture, checks it against `SHA256SUMS` before installing,
 refuses platforms without a prebuilt tarball, and does not invoke
-`sudo` itself. The `v0.4.0-rc5` installer accepts Linux x86_64 only.
+`sudo` itself. Installers before `v0.4.0-rc6` accept Linux x86_64 only.
 
 ---
 
