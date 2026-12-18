@@ -76,10 +76,13 @@ chain commit is the load-bearing reference.
 
 ### When `assignment_targeting` is disabled
 
-- The generator falls back to the pre-#97 selection: the target is
+- The generator falls back to the pre-#97 selection, which draws only
+  from funded **V1** files: no V2 file is challenged on this path,
+  whatever its fee deposit (`generate_challenge_with_targets` in
+  `sum-chain:crates/state/src/storage_metadata.rs`). The target is
   drawn uniformly from all active archives, regardless of assignment.
 - Consequence for archives: an active archive may be challenged for a
-  chunk it was never assigned to hold. To answer the challenge in
+  chunk of a V1 file it was never assigned to hold. To answer the challenge in
   time, the archive would need to fetch the chunk from a peer (via
   the discovery mechanisms described in
   [`../architecture/networking.md`](../architecture/networking.md))
@@ -88,8 +91,10 @@ chain commit is the load-bearing reference.
 ### V1 legacy path
 
 Files registered on the V1 path (`sum-node --client ingest`,
-without the `V2` suffix) continue to use the pre-#97 selection
-regardless of gate state. This path exists for backwards
+without the `V2` suffix) are challenged only through the pre-#97
+selection, that is, while the V2 challenge paths are off; at or above
+the assignment-targeting gate the generator draws only from V2 files.
+This path exists for backwards
 compatibility with V1 files that predate chain-plan v3.2 and is not
 the mainnet write path today.
 
@@ -207,7 +212,8 @@ registered root at the challenged position.
 - that more than one copy of the chunk exists;
 - anything about a file the chain no longer challenges: only Active
   files with a positive fee pool are challenged, and each answered
-  challenge draws on that pool.
+  challenge draws on that pool (see
+  [Fee deposit policy](../client/upload-and-download.md#fee-deposit-policy)).
 
 **Consequence for durability.** The reward and the slash hold an
 archive to answering its challenges on time. They do not make keeping
@@ -269,7 +275,8 @@ the difference lies in what workload the archive must handle.
   for the archive's L1 address at the current active-node count.
   Off-assignment chunks are not challenged for this archive.
 - **Gate off (uniform targeting).** An archive may be asked to prove
-  any chunk of any funded V2 file (or V1 file, always). The archive
+  any chunk of any funded V1 file; V2 files are not challenged on this
+  path. The archive
   must be able to fetch an unassigned chunk from a peer and submit a
   valid Merkle proof within `CHALLENGE_TTL_BLOCKS` blocks, or accept
   the slash. Disk provisioning for the assigned set remains the
