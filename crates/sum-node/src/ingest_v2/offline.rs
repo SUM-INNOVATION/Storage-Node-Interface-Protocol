@@ -1,19 +1,29 @@
-//! Offline preparation and restart-safe publication of Public files
-//! (SNIP #57, item 2).
+//! Offline preparation and restart-safe publication (SNIP #57, item 2).
 //!
 //! Publishing is split into two steps, which can run on different machines
 //! and at different times:
 //!
-//! 1. **Prepare** ([`PreparedPublic::create_from_file`],
-//!    [`PreparedPublic::create_from_bytes`], or `client::prepare_offline`).
-//!    No network and no key. The input is chunked and written to a new
-//!    directory: the payload, its manifest and a descriptor. The same input
-//!    (contents and file name) always gives byte-identical files and the
-//!    same merkle root, so a preparation can be checked by preparing again.
+//! 1. **Prepare.** No network and no secret key.
+//!    * Public files ([`PreparedPublic::create_from_file`],
+//!      [`PreparedPublic::create_from_bytes`], or `client::prepare_offline`):
+//!      the input is chunked and written to a new directory: the payload,
+//!      its manifest and a descriptor. The same input (contents and file
+//!      name) always gives byte-identical files and the same merkle root,
+//!      so a preparation can be checked by preparing again.
+//!    * Private files ([`PreparedPrivate::create_from_file`],
+//!      [`PreparedPrivate::create_from_bytes`], or
+//!      `client::prepare_offline_private`): the input is encrypted under a
+//!      fresh file key (`K_file`) during preparation. The directory keeps
+//!      the ciphertext, the encrypted manifest and `K_file` wrapped to the
+//!      owner and to each recipient (the same 80-byte bundles the
+//!      registration carries); `K_file` itself is discarded (zeroized) and
+//!      never written. Only public keys are needed. No plaintext is
+//!      written.
 //! 2. **Publish** ([`IngestPipeline::publish_prepared`]). Online, with the
 //!    owner key. The directory is checked again, then the file is
 //!    registered, pushed and activated, starting from what the chain
-//!    already holds.
+//!    already holds. Every transaction is signed at this point, with the
+//!    nonce the chain assigns then.
 //!
 //! ## Restart safety
 //!
@@ -35,17 +45,23 @@
 //! | `Finalized` | Uses it and continues with the next stage. |
 //! | `Pending`, `Included` | Waits for it. Sends nothing. |
 //! | `Unknown` | Broadcasts the same recorded bytes again (the earlier call may have stopped before they reached the node), then waits. Same nonce, so it executes at most once. |
-//! | `Dropped` | It was not included and will not be. The record is set aside and a new transaction is signed with the current nonce. |
-//! | `Failed` | It executed and was refused, and its fee is spent. Publish stops: a new transaction would pay another fee, so it is not signed automatically. |
+//! | `Dropped` | If the account's nonce is still the recorded one, the record is set aside (an audited record is written) and one new transaction is signed **at that same nonce**, so at most one of the two can ever execute. Otherwise publish stops. |
+//! | `Failed` | Publish stops: a new transaction would pay another fee, so it is not signed automatically. |
 //!
-//! A record is created with a link that never replaces an existing file, so
-//! two publications of one directory at once cannot both record, and send,
-//! a registration.
+//! A `Failed` record, or an `Unknown` one whose nonce another transaction
+//! used, is continued only by the audited recovery
+//! ([`IngestPipeline::recover_prepared`], `sum-node publish-recover`): it
+//! sets the record aside only on chain evidence that the transaction
+//! cannot execute later, then allows exactly one new signature.
 //!
-//! Private files and signing at preparation time are not covered: each
-//! needs a design choice first (where the file key and the ciphertext live
-//! between the two steps; when the chain nonce is assigned). The guide is
-//! `docs/client/offline.md`.
+//! The journal is append-only. A record is created with a link that never
+//! replaces an existing file, so two publications of one directory at once
+//! cannot both record, and send, a registration. A record that is set
+//! aside stays where it is; the set-aside record next to it names the
+//! evidence, and the replacement is written under the next generation
+//! (`<kind>.json`, then `<kind>.1.json`, and so on).
+//!
+//! The guide is `docs/client/offline.md`.
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -64,15 +80,37 @@ use sumchain_wire::transaction::{SignedTransaction, TxInner, TxPayload};
 use tracing::{info, warn};
 
 use super::{
-    IngestOutcome, IngestPipeline, IngestStage, PeerResolver, RegistrationTx, SuggestedAction,
-    V2IngestNet, V2IngestRpc, eligible_archive_addresses, sent_registration_error,
+    IngestOutcome, IngestPipeline, IngestStage, PeerResolver, PreparedPrivateUpload, PrivateUpload,
+    RegistrationTx, ResumeSource, SuggestedAction, V2IngestNet, V2IngestRpc,
+    eligible_archive_addresses, sent_registration_error,
 };
 use crate::client::check_file_name;
 use crate::tx_wait::{TxWaitError, wait_for_finalized};
 
-/// The `format` field of a prepared directory's `prepared.json`.
+mod private;
+mod recovery;
+
+pub use private::{PREPARED_PRIVATE_FORMAT, PreparedPrivate};
+pub use recovery::{RecoveryReport, RecoveryVerdict, SetAsideRule};
+
+/// Exit status of `sum-node publish-recover`
+/// ([`IngestPipeline::recover_prepared`]).
+pub mod recover_exit {
+    /// The record was set aside (one new transaction may be signed), was
+    /// adopted (it succeeded), or its replacement's pinned nonce was lifted.
+    pub const DONE: i32 = 0;
+    /// An error: nothing was written (no record, a record of another
+    /// account, a failed chain read).
+    pub const ERROR: i32 = 1;
+    /// Refused: the chain does not show that the recorded transaction
+    /// cannot execute later. Nothing was written.
+    pub const REFUSED: i32 = 3;
+}
+
+/// The `format` field of a prepared Public directory's `prepared.json`.
 pub const PREPARED_FORMAT: &str = "sum-node/prepared-public";
-/// The `version` field of `prepared.json` this build writes and reads.
+/// The `version` field of `prepared.json` this build writes and reads, for
+/// both formats.
 pub const PREPARED_VERSION: u32 = 1;
 
 const DESCRIPTOR_FILE: &str = "prepared.json";
@@ -156,11 +194,7 @@ impl PreparedPublic {
     /// copy is chunked, so a later change to `src` does not affect the
     /// preparation. See [`Self::create_from_bytes`] for `dir`.
     pub fn create_from_file(src: &Path, dir: &Path) -> Result<Self> {
-        let file_name = src
-            .file_name()
-            .and_then(OsStr::to_str)
-            .ok_or_else(|| anyhow!("prepare: {} has no UTF-8 file name", src.display()))?;
-        check_file_name(file_name).context("prepare")?;
+        let file_name = utf8_file_name(src)?;
         Self::create(dir, file_name, |payload| {
             let mut input = File::open(src)?;
             write_new_file(payload, |f| io::copy(&mut input, f).map(drop))
@@ -172,10 +206,7 @@ impl PreparedPublic {
         file_name: &str,
         write_payload: impl FnOnce(&Path) -> io::Result<()>,
     ) -> Result<Self> {
-        let parent = match dir.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p,
-            _ => Path::new("."),
-        };
+        let parent = parent_of(dir);
         let staging = private_tempdir_in(parent, ".sum-prepare-").with_context(|| {
             format!(
                 "prepare: create a staging directory in {}",
@@ -224,17 +255,7 @@ impl PreparedPublic {
             }
             return Ok(existing);
         }
-        // On Unix, `rename` replaces an empty directory at `dir`.
-        fs::rename(staging.path(), dir).with_context(|| {
-            format!(
-                "prepare: move {} into place at {}",
-                staging.path().display(),
-                dir.display()
-            )
-        })?;
-        // The staging name no longer exists; keep `TempDir` from removing it.
-        let _ = staging.keep();
-        sync_dir(parent)?;
+        move_into_place(staging, dir)?;
         Self::open(dir)
     }
 
@@ -269,7 +290,8 @@ impl PreparedPublic {
         }
         if descriptor.visibility != "public" {
             bail!(
-                "prepared directory {}: visibility {:?}; only \"public\" is supported",
+                "prepared directory {}: visibility {:?}; a {PREPARED_FORMAT:?} directory is \
+                 \"public\"",
                 dir.display(),
                 descriptor.visibility
             );
@@ -334,6 +356,59 @@ impl PreparedPublic {
     }
 }
 
+/// A prepared directory of either visibility, told apart by the `format`
+/// of its `prepared.json`.
+#[derive(Debug)]
+pub enum Prepared {
+    /// A Public preparation.
+    Public(PreparedPublic),
+    /// A Private preparation.
+    Private(Box<PreparedPrivate>),
+}
+
+impl Prepared {
+    /// Open and check the prepared directory `dir`
+    /// ([`PreparedPublic::open`] or [`PreparedPrivate::open`], by format).
+    pub fn open(dir: &Path) -> Result<Self> {
+        #[derive(Deserialize)]
+        struct FormatOnly {
+            format: String,
+        }
+        let path = dir.join(DESCRIPTOR_FILE);
+        let bytes = fs::read(&path)
+            .with_context(|| format!("prepared directory: read {}", path.display()))?;
+        let FormatOnly { format } = serde_json::from_slice(&bytes)
+            .with_context(|| format!("prepared directory: parse {}", path.display()))?;
+        match format.as_str() {
+            PREPARED_FORMAT => PreparedPublic::open(dir).map(Self::Public),
+            PREPARED_PRIVATE_FORMAT => {
+                PreparedPrivate::open(dir).map(|p| Self::Private(Box::new(p)))
+            }
+            other => bail!(
+                "prepared directory {}: format {other:?}, expected {PREPARED_FORMAT:?} or \
+                 {PREPARED_PRIVATE_FORMAT:?}",
+                dir.display()
+            ),
+        }
+    }
+
+    /// The directory.
+    pub fn dir(&self) -> &Path {
+        match self {
+            Self::Public(p) => p.dir(),
+            Self::Private(p) => p.dir(),
+        }
+    }
+
+    /// The file's merkle root (for a Private file, of its ciphertext).
+    pub fn merkle_root(&self) -> [u8; 32] {
+        match self {
+            Self::Public(p) => p.merkle_root(),
+            Self::Private(p) => p.merkle_root(),
+        }
+    }
+}
+
 fn manifest_cbor(manifest: &DataManifest) -> Result<Vec<u8>> {
     // The encoding `s3_push_manifest` sends for a Public file.
     let mut bytes = Vec::new();
@@ -345,20 +420,45 @@ fn hex0x(bytes: &[u8]) -> String {
     format!("0x{}", hex::encode(bytes))
 }
 
+/// Decode `0x`-prefixed hex of exactly `N` bytes.
+fn parse_hex0x<const N: usize>(s: &str, what: &str) -> Result<[u8; N]> {
+    let digits = s
+        .strip_prefix("0x")
+        .ok_or_else(|| anyhow!("{what}: {s:?} does not start with 0x"))?;
+    let bytes = hex::decode(digits).with_context(|| format!("{what}: {s:?} is not hex"))?;
+    bytes
+        .try_into()
+        .map_err(|b: Vec<u8>| anyhow!("{what}: {} bytes, expected {N}", b.len()))
+}
+
 // ── Journal ─────────────────────────────────────────────────────────────────
 
-/// A transaction publication records before broadcasting it.
+/// A kind of transaction publication records in the journal before
+/// broadcasting it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum JournaledTx {
+pub enum JournaledTx {
+    /// `RegisterFilePendingV2`, recorded as `journal/register*.json`.
     Register,
+    /// `ActivateFileV2`, recorded as `journal/activate*.json`.
     Activate,
 }
 
 impl JournaledTx {
-    fn name(self) -> &'static str {
+    /// `"register"` or `"activate"`: the journal file stem, and the value
+    /// `sum-node publish-recover --kind` takes.
+    pub fn name(self) -> &'static str {
         match self {
             JournaledTx::Register => "register",
             JournaledTx::Activate => "activate",
+        }
+    }
+
+    /// The kind named `name` ([`Self::name`]).
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "register" => Some(JournaledTx::Register),
+            "activate" => Some(JournaledTx::Activate),
+            _ => None,
         }
     }
 
@@ -370,7 +470,8 @@ impl JournaledTx {
     }
 }
 
-/// One record: `journal/<kind>.json`.
+/// One record: `journal/<kind>.json` (generation 0) or
+/// `journal/<kind>.<generation>.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RecordedTx {
@@ -381,40 +482,220 @@ pub(crate) struct RecordedTx {
     tx_hex: String,
 }
 
-/// The journal of a prepared directory (`journal/`).
+/// An audited set-aside of the record of one generation:
+/// `journal/<kind>.set-aside-<generation>.json`. Written once, never
+/// replaced; it authorizes exactly one record of the next generation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SetAsideRecord {
+    kind: String,
+    merkle_root: String,
+    /// The generation whose record is set aside.
+    generation: u32,
+    /// The record set aside.
+    tx_hash: String,
+    nonce: u64,
+    /// The account and chain the decision was made for.
+    account: String,
+    chain_id: u64,
+    /// Why the record may be set aside ([`SetAsideRule::name`]).
+    rule: String,
+    /// The nonce the replacement must be signed with, so that it and the
+    /// record set aside can never both execute; `None`: the account's
+    /// current nonce (the evidence shows the recorded nonce is used).
+    replacement_nonce: Option<u64>,
+    evidence: SetAsideEvidence,
+    /// When the decision was made (Unix seconds, this machine's clock).
+    decided_at_unix_secs: u64,
+}
+
+/// What the chain showed when a record was set aside.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SetAsideEvidence {
+    /// `chain_getTransactionStatus` of the record set aside.
+    status: serde_json::Value,
+    /// `chain_getBlockHeight("finalized")`.
+    finalized_height: u64,
+    /// `get_nonce` of the account.
+    account_nonce: u64,
+    /// The transaction that shows the recorded nonce is used, if one was
+    /// needed.
+    witness: Option<WitnessEvidence>,
+}
+
+/// A finalized, successful transaction of the same account at the
+/// recorded nonce or above.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WitnessEvidence {
+    tx_hash: String,
+    nonce: u64,
+    block_height: u64,
+}
+
+/// An audited lift of a set-aside's pinned nonce:
+/// `journal/<kind>.lift-<generation>.json`. Written once, never replaced,
+/// when no replacement was recorded yet and a witness shows the pinned
+/// nonce is used for good, so the record set aside can never execute and
+/// the replacement may take the account's current nonce.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LiftRecord {
+    kind: String,
+    merkle_root: String,
+    /// The generation of the set-aside whose pin is lifted.
+    generation: u32,
+    /// The record set aside, and the nonce its replacement was pinned to.
+    tx_hash: String,
+    pinned_nonce: u64,
+    account: String,
+    chain_id: u64,
+    /// `chain_getTransactionStatus` of the record set aside.
+    status: serde_json::Value,
+    witness: WitnessEvidence,
+    decided_at_unix_secs: u64,
+}
+
+/// The journal of a prepared directory (`journal/`). Append-only: files
+/// are created, never replaced or removed.
 pub(crate) struct PublishJournal {
     dir: PathBuf,
     merkle_root: [u8; 32],
 }
 
 impl PublishJournal {
-    pub(crate) fn open(prepared: &PreparedPublic) -> Result<Self> {
-        let dir = prepared.dir().join(JOURNAL_DIR);
+    /// The journal of the prepared directory `prepared_dir`, whose file has
+    /// root `merkle_root`. Creates `journal/` if it is missing.
+    pub(crate) fn open(prepared_dir: &Path, merkle_root: [u8; 32]) -> Result<Self> {
+        let dir = prepared_dir.join(JOURNAL_DIR);
         if !dir.is_dir() {
             create_private_dir(&dir)?;
-            sync_dir(prepared.dir())?;
+            sync_dir(prepared_dir)?;
         }
-        Ok(Self {
-            dir,
-            merkle_root: prepared.merkle_root(),
-        })
+        Ok(Self { dir, merkle_root })
     }
 
     pub(crate) fn merkle_root(&self) -> [u8; 32] {
         self.merkle_root
     }
 
-    fn path(&self, kind: JournaledTx) -> PathBuf {
-        self.dir.join(format!("{}.json", kind.name()))
+    fn record_path(&self, kind: JournaledTx, generation: u32) -> PathBuf {
+        match generation {
+            0 => self.dir.join(format!("{}.json", kind.name())),
+            g => self.dir.join(format!("{}.{g}.json", kind.name())),
+        }
     }
 
-    /// The record for `kind`, if one was written.
-    fn recorded(&self, kind: JournaledTx) -> Result<Option<RecordedTx>> {
-        let path = self.path(kind);
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e).with_context(|| format!("journal: read {}", path.display())),
+    fn set_aside_path(&self, kind: JournaledTx, generation: u32) -> PathBuf {
+        self.dir
+            .join(format!("{}.set-aside-{generation}.json", kind.name()))
+    }
+
+    fn lift_path(&self, kind: JournaledTx, generation: u32) -> PathBuf {
+        self.dir
+            .join(format!("{}.lift-{generation}.json", kind.name()))
+    }
+
+    /// The lift of the pin of `kind`'s set-aside of `generation`, if one
+    /// was written.
+    pub(crate) fn lift_of(&self, kind: JournaledTx, generation: u32) -> Result<Option<LiftRecord>> {
+        let path = self.lift_path(kind, generation);
+        let Some(bytes) = read_if_exists(&path)? else {
+            return Ok(None);
+        };
+        let rec: LiftRecord = serde_json::from_slice(&bytes)
+            .with_context(|| format!("journal: parse {}", path.display()))?;
+        if rec.kind != kind.name()
+            || rec.merkle_root != hex0x(&self.merkle_root)
+            || rec.generation != generation
+        {
+            bail!(
+                "journal: {} does not lift the pin of the {} set-aside of generation \
+                 {generation} of {}",
+                path.display(),
+                kind.name(),
+                hex0x(&self.merkle_root)
+            );
+        }
+        Ok(Some(rec))
+    }
+
+    /// Write `rec`, durably and without replacing anything. The set-aside
+    /// it lifts must be the latest of its kind, pinned to `rec`'s nonce,
+    /// with no replacement recorded yet.
+    pub(crate) fn write_lift(&self, kind: JournaledTx, rec: &LiftRecord) -> Result<PathBuf> {
+        let generation = self.generation(kind)?;
+        let set_aside = match generation.checked_sub(1) {
+            Some(previous) if previous == rec.generation => self.set_aside_of(kind, previous)?,
+            _ => None,
+        };
+        let pinned = set_aside.as_ref().and_then(|s| s.replacement_nonce);
+        if pinned != Some(rec.pinned_nonce)
+            || set_aside.as_ref().map(|s| &s.tx_hash) != Some(&rec.tx_hash)
+            || self.read_record(kind, generation)?.is_some()
+        {
+            bail!(
+                "journal: the {} set-aside of generation {} is not the latest, is not pinned to \
+                 nonce {}, or already has a replacement; nothing was written",
+                kind.name(),
+                rec.generation,
+                rec.pinned_nonce
+            );
+        }
+        let path = self.lift_path(kind, rec.generation);
+        let mut bytes = serde_json::to_vec_pretty(rec)?;
+        bytes.push(b'\n');
+        match self.write_new(&path, &bytes)? {
+            true => Ok(path),
+            false => bail!(
+                "journal: {} exists: the pin was lifted already",
+                path.display()
+            ),
+        }
+    }
+
+    /// The nonce a new record of `kind` and `generation` must be signed
+    /// with, and the hash it must not repeat: from the set-aside of the
+    /// previous generation, unless its pin was lifted.
+    fn replacement_terms(
+        &self,
+        kind: JournaledTx,
+        generation: u32,
+    ) -> Result<(Option<u64>, Option<String>)> {
+        let Some(previous) = generation.checked_sub(1) else {
+            return Ok((None, None));
+        };
+        let Some(set_aside) = self.set_aside_of(kind, previous)? else {
+            return Ok((None, None));
+        };
+        let pinned = match self.lift_of(kind, previous)? {
+            Some(_) => None,
+            None => set_aside.replacement_nonce,
+        };
+        Ok((pinned, Some(set_aside.tx_hash)))
+    }
+
+    /// The generation the next record of `kind` is written as, and the
+    /// current record is read from: how many records of `kind` were set
+    /// aside, counted from generation 0.
+    pub(crate) fn generation(&self, kind: JournaledTx) -> Result<u32> {
+        let mut generation = 0;
+        while self
+            .set_aside_path(kind, generation)
+            .try_exists()
+            .with_context(|| format!("journal: read {}", self.dir.display()))?
+        {
+            generation += 1;
+        }
+        Ok(generation)
+    }
+
+    /// The record of `kind` and `generation`, if one was written.
+    fn read_record(&self, kind: JournaledTx, generation: u32) -> Result<Option<RecordedTx>> {
+        let path = self.record_path(kind, generation);
+        let Some(bytes) = read_if_exists(&path)? else {
+            return Ok(None);
         };
         let rec: RecordedTx = serde_json::from_slice(&bytes)
             .with_context(|| format!("journal: parse {}", path.display()))?;
@@ -431,53 +712,110 @@ impl PublishJournal {
         Ok(Some(rec))
     }
 
-    /// Write `rec` durably. Fails, writing nothing, if a record for its kind
-    /// exists: the file appears in one step (a hard link to a complete,
-    /// synced temporary file) and is never replaced.
-    fn record(&self, kind: JournaledTx, rec: &RecordedTx) -> Result<()> {
-        let path = self.path(kind);
+    /// The record of `kind` of the current generation, if one was written.
+    #[cfg(test)]
+    fn recorded(&self, kind: JournaledTx) -> Result<Option<RecordedTx>> {
+        self.read_record(kind, self.generation(kind)?)
+    }
+
+    /// The set-aside record of `kind` and `generation`, if one was written.
+    pub(crate) fn set_aside_of(
+        &self,
+        kind: JournaledTx,
+        generation: u32,
+    ) -> Result<Option<SetAsideRecord>> {
+        let path = self.set_aside_path(kind, generation);
+        let Some(bytes) = read_if_exists(&path)? else {
+            return Ok(None);
+        };
+        let rec: SetAsideRecord = serde_json::from_slice(&bytes)
+            .with_context(|| format!("journal: parse {}", path.display()))?;
+        if rec.kind != kind.name()
+            || rec.merkle_root != hex0x(&self.merkle_root)
+            || rec.generation != generation
+        {
+            bail!(
+                "journal: {} does not set aside the {} of generation {generation} of {}",
+                path.display(),
+                kind.name(),
+                hex0x(&self.merkle_root)
+            );
+        }
+        Ok(Some(rec))
+    }
+
+    /// Write `rec` as the record of `kind` and `generation`, durably.
+    /// Fails, writing nothing, if that record exists: the file appears in
+    /// one step (a hard link to a complete, synced temporary file) and is
+    /// never replaced.
+    fn record(&self, kind: JournaledTx, generation: u32, rec: &RecordedTx) -> Result<()> {
+        let path = self.record_path(kind, generation);
         let mut bytes = serde_json::to_vec_pretty(rec)?;
         bytes.push(b'\n');
+        match self.write_new(&path, &bytes)? {
+            true => Ok(()),
+            false => bail!(
+                "journal: {} exists: another publication of this directory recorded a {} \
+                 first. Nothing was sent by this one.",
+                path.display(),
+                kind.op()
+            ),
+        }
+    }
+
+    /// Write `rec` as the set-aside record of its generation, durably and
+    /// without replacing anything. The record it sets aside must be the
+    /// current one of its kind, and must hold the same transaction.
+    pub(crate) fn write_set_aside(
+        &self,
+        kind: JournaledTx,
+        rec: &SetAsideRecord,
+    ) -> Result<PathBuf> {
+        let generation = self.generation(kind)?;
+        let current = self.read_record(kind, generation)?;
+        if rec.generation != generation
+            || current.as_ref().map(|c| (&c.tx_hash, c.nonce)) != Some((&rec.tx_hash, rec.nonce))
+        {
+            bail!(
+                "journal: the {} record of generation {} ({}) is not the current one; nothing \
+                 was set aside",
+                kind.name(),
+                rec.generation,
+                rec.tx_hash
+            );
+        }
+        let path = self.set_aside_path(kind, generation);
+        let mut bytes = serde_json::to_vec_pretty(rec)?;
+        bytes.push(b'\n');
+        match self.write_new(&path, &bytes)? {
+            true => Ok(path),
+            false => bail!(
+                "journal: {} exists: the record was set aside by another call",
+                path.display()
+            ),
+        }
+    }
+
+    /// Create `path` with `bytes` in one step: a hard link to a complete,
+    /// synced temporary file, then a sync of the directory. `false`, with
+    /// nothing changed, if `path` exists.
+    fn write_new(&self, path: &Path, bytes: &[u8]) -> Result<bool> {
         let tmp = tempfile::Builder::new()
             .prefix(".record-")
             .tempfile_in(&self.dir)
             .with_context(|| {
                 format!("journal: create a temporary file in {}", self.dir.display())
             })?;
-        tmp.as_file().write_all(&bytes)?;
+        tmp.as_file().write_all(bytes)?;
         tmp.as_file().sync_all()?;
-        match fs::hard_link(tmp.path(), &path) {
+        match fs::hard_link(tmp.path(), path) {
             Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => bail!(
-                "journal: {} exists: another publication of this directory recorded a {} \
-                 first. Nothing was sent by this one.",
-                path.display(),
-                kind.op()
-            ),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
             Err(e) => return Err(e).with_context(|| format!("journal: write {}", path.display())),
         }
         drop(tmp);
-        sync_dir(&self.dir)
-    }
-
-    /// Move the record for `kind` aside (to `<kind>.dropped-<hash>.json`) so
-    /// that a new one can be written.
-    fn set_aside(&self, kind: JournaledTx, rec: &RecordedTx) -> Result<()> {
-        let from = self.path(kind);
-        let short = rec.tx_hash.trim_start_matches("0x");
-        let to = self.dir.join(format!(
-            "{}.dropped-{}.json",
-            kind.name(),
-            &short[..short.len().min(16)]
-        ));
-        match fs::hard_link(&from, &to) {
-            // The same transaction was set aside before: same content.
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e).with_context(|| format!("journal: keep {}", to.display())),
-        }
-        fs::remove_file(&from).with_context(|| format!("journal: remove {}", from.display()))?;
-        sync_dir(&self.dir)
+        sync_dir(&self.dir)?;
+        Ok(true)
     }
 }
 
@@ -531,53 +869,59 @@ where
     N: V2IngestNet + 'static,
     P: PeerResolver + 'static,
 {
-    /// Publish the prepared directory `dir` (see the
-    /// [module docs](crate::ingest_v2::offline)):
-    /// check it, read the chain, and register, push and activate the file
-    /// from where the chain stands. Call it again, on the same directory,
-    /// after any failure or interruption; it never signs a transaction
-    /// that could duplicate one already sent.
+    /// Publish the prepared directory `dir`, Public or Private (see the
+    /// [module docs](crate::ingest_v2::offline)): check it, read the chain,
+    /// and register, push and activate the file from where the chain
+    /// stands. Call it again, on the same directory, after any failure or
+    /// interruption; it never signs a transaction that could duplicate one
+    /// already sent.
     ///
-    /// * The root is not on chain: [`Self::run`] on the payload, with
-    ///   every transaction recorded in the journal before it is broadcast.
+    /// * The root is not on chain: [`Self::run`] on the payload (Public),
+    ///   or the Private stages on the stored ciphertext, with every
+    ///   transaction recorded in the journal before it is broadcast.
     ///   [`IngestOutcome::Activated`] on success.
-    /// * The root is Pending, registered by this account:
-    ///   [`Self::resume`], with the activation recorded first. Only the
-    ///   chunks the chain reports missing are pushed. If the chain reports
-    ///   every chunk covered, the manifest is pushed again first, because
-    ///   resume skips that step and an earlier call may have stopped
-    ///   before it. [`IngestOutcome::ResumedActivated`] on success.
+    /// * The root is Pending, registered by this account, with the
+    ///   preparation's visibility: [`Self::resume`], with the activation
+    ///   recorded first. Only the chunks the chain reports missing are
+    ///   pushed. If the chain reports every chunk covered, the manifest is
+    ///   pushed again first, because resume skips that step and an earlier
+    ///   call may have stopped before it.
+    ///   [`IngestOutcome::ResumedActivated`] on success.
     /// * The root is Active: [`IngestOutcome::ActivatedOnChain`], with
     ///   nothing sent.
-    /// * The root is registered by another account, or is Private:
-    ///   [`IngestOutcome::Failed`], with nothing sent.
+    /// * The root is registered by another account, or with the other
+    ///   visibility: [`IngestOutcome::Failed`], with nothing sent.
+    ///
+    /// A Private directory is published only by its owner: this account's
+    /// key must open the owner's key bundle, and the descriptor must carry
+    /// the seal made under that key, before anything is read or sent. The
+    /// file key is unwrapped in memory to check the preparation and is
+    /// zeroized; it is never written.
     pub async fn publish_prepared(&self, dir: &Path) -> IngestOutcome {
-        let failed =
-            |manifest: Option<DataManifest>, source: anyhow::Error| IngestOutcome::Failed {
-                stage: IngestStage::Register,
-                manifest,
-                source,
-            };
-        let prepared = match PreparedPublic::open(dir) {
-            Ok(p) => p,
-            Err(e) => return failed(None, e.context("publish: nothing was sent")),
-        };
-        let journal = match PublishJournal::open(&prepared) {
+        match Prepared::open(dir) {
+            Ok(Prepared::Public(p)) => self.publish_public(p).await,
+            Ok(Prepared::Private(p)) => self.publish_private(*p).await,
+            Err(e) => publish_failed(None, e.context("publish: nothing was sent")),
+        }
+    }
+
+    async fn publish_public(&self, prepared: PreparedPublic) -> IngestOutcome {
+        let root = prepared.merkle_root();
+        let journal = match PublishJournal::open(prepared.dir(), root) {
             Ok(j) => j,
             Err(e) => {
-                return failed(
+                return publish_failed(
                     Some(prepared.manifest().clone()),
                     e.context("publish: nothing was sent"),
                 );
             }
         };
-        let root = prepared.merkle_root();
         let root_hex = hex0x(&root);
         let payload = prepared.payload_path();
         let info = match self.rpc.storage_get_file_info_v2(&root_hex).await {
             Ok(info) => info,
             Err(e) => {
-                return failed(
+                return publish_failed(
                     Some(prepared.manifest().clone()),
                     e.context(format!(
                         "publish: storage_getFileInfoV2({root_hex}) failed; nothing was sent"
@@ -588,46 +932,138 @@ where
         let Some(info) = info else {
             return self.run_with(&payload, Some(&journal)).await;
         };
-        if info.owner != self.my_addr_base58 {
-            return failed(
-                Some(prepared.manifest().clone()),
-                anyhow!(
-                    "publish: {root_hex} is registered on chain by {}, not by this account ({}). \
-                     Nothing was sent.",
-                    info.owner,
-                    self.my_addr_base58
-                ),
-            );
-        }
-        if !info.visibility.is_public() {
-            return failed(
-                Some(prepared.manifest().clone()),
-                anyhow!(
-                    "publish: {root_hex} is registered on chain as Private, but this is a Public \
-                     preparation. Nothing was sent."
-                ),
-            );
+        if let Err(e) = self.check_row(&info, &root_hex, false) {
+            return publish_failed(Some(prepared.manifest().clone()), e);
         }
         if info.lifecycle.is_pending()
-            && let Err(outcome) = self.push_manifest_if_covered(&prepared, &info).await
+            && let Err(outcome) = self
+                .push_manifest_if_covered(prepared.manifest(), None, &info)
+                .await
         {
             return *outcome;
         }
-        self.resume_with(root, &payload, Some(&journal)).await
+        self.resume_with(root, ResumeSource::File(&payload), Some(&journal))
+            .await
+    }
+
+    async fn publish_private(&self, prepared: PreparedPrivate) -> IngestOutcome {
+        let root = prepared.merkle_root();
+        let root_hex = hex0x(&root);
+        // Owner, seal and manifest first: a directory this account cannot
+        // open, or one changed after preparation, sends nothing.
+        let unsealed = match prepared.unseal(&self.signing_key_seed, self.my_addr) {
+            Ok(u) => u,
+            Err(e) => return publish_failed(None, e.context("publish: nothing was sent")),
+        };
+        let journal = match PublishJournal::open(prepared.dir(), root) {
+            Ok(j) => j,
+            Err(e) => {
+                return publish_failed(
+                    Some(unsealed.manifest),
+                    e.context("publish: nothing was sent"),
+                );
+            }
+        };
+        let info = match self.rpc.storage_get_file_info_v2(&root_hex).await {
+            Ok(info) => info,
+            Err(e) => {
+                return publish_failed(
+                    Some(unsealed.manifest),
+                    e.context(format!(
+                        "publish: storage_getFileInfoV2({root_hex}) failed; nothing was sent"
+                    )),
+                );
+            }
+        };
+        let Some(info) = info else {
+            if let Err(e) = self.private_preflight().await {
+                return publish_failed(Some(unsealed.manifest), e);
+            }
+            return self
+                .run_private_upload(
+                    PrivateUpload {
+                        manifest: unsealed.manifest,
+                        ciphertext: &unsealed.ciphertext,
+                        encrypted_manifest_bytes: unsealed.encrypted_manifest_bytes,
+                        initial_access: unsealed.initial_access,
+                        stored_size_bytes: unsealed.stored_size_bytes,
+                    },
+                    Some(&journal),
+                )
+                .await;
+        };
+        if let Err(e) = self.check_row(&info, &root_hex, true) {
+            return publish_failed(Some(unsealed.manifest), e);
+        }
+        if info.lifecycle.is_pending()
+            && let Err(outcome) = self
+                .push_manifest_if_covered(
+                    &unsealed.manifest,
+                    Some(&unsealed.encrypted_manifest_bytes),
+                    &info,
+                )
+                .await
+        {
+            return *outcome;
+        }
+        let upload = PreparedPrivateUpload {
+            manifest: unsealed.manifest,
+            ciphertext: unsealed.ciphertext,
+            encrypted_manifest_bytes: unsealed.encrypted_manifest_bytes,
+        };
+        self.resume_with(root, ResumeSource::PreparedPrivate(upload), Some(&journal))
+            .await
+    }
+
+    /// The checks [`Self::run_private`] makes before encrypting, made
+    /// before a prepared Private file is registered: R is not 0, and V2 is
+    /// enabled at the finalized height.
+    async fn private_preflight(&self) -> Result<()> {
+        if self.params.assignment_replication_factor == 0 {
+            bail!(
+                "publish: assignment_replication_factor is 0; refusing to register a file with \
+                 no assignment targets. Nothing was sent."
+            );
+        }
+        self.check_v2_enabled().await.map(drop)
+    }
+
+    /// A chain row for the root is usable only if this account registered
+    /// it, with the preparation's visibility.
+    fn check_row(&self, info: &StorageFileInfoV2, root_hex: &str, private: bool) -> Result<()> {
+        if info.owner != self.my_addr_base58 {
+            bail!(
+                "publish: {root_hex} is registered on chain by {}, not by this account ({}). \
+                 Nothing was sent.",
+                info.owner,
+                self.my_addr_base58
+            );
+        }
+        let (row, prepared) = match private {
+            false => ("Private", "Public"),
+            true => ("Public", "Private"),
+        };
+        if info.visibility.is_private() != private {
+            bail!(
+                "publish: {root_hex} is registered on chain as {row}, but this is a {prepared} \
+                 preparation. Nothing was sent."
+            );
+        }
+        Ok(())
     }
 
     /// For a Pending file the chain reports fully covered, push the
-    /// manifest to every assigned archive before [`Self::resume`], which
-    /// goes straight to activation in that case. Archives accept a manifest
-    /// they already hold. Any other coverage answer is left to resume,
-    /// which reports it.
+    /// manifest (`override_bytes`, or `manifest` as CBOR) to every assigned
+    /// archive before [`Self::resume`], which goes straight to activation
+    /// in that case. Archives accept a manifest they already hold. Any
+    /// other coverage answer is left to resume, which reports it.
     async fn push_manifest_if_covered(
         &self,
-        prepared: &PreparedPublic,
+        manifest: &DataManifest,
+        override_bytes: Option<&[u8]>,
         info: &StorageFileInfoV2,
     ) -> Result<(), Box<IngestOutcome>> {
-        let root = prepared.merkle_root();
-        let manifest = prepared.manifest();
+        let root = manifest.merkle_root;
         let coverage = match self
             .rpc
             .storage_get_assignment_coverage_v2(&hex0x(&root), None, None)
@@ -673,15 +1109,15 @@ where
             archives = assigned.len(),
             "publish: chain reports full coverage; pushing the manifest before activation"
         );
-        self.s3_push_manifest(manifest, &assigned, None)
+        self.s3_push_manifest(manifest, &assigned, override_bytes.map(<[u8]>::to_vec))
             .await
             .map_err(needs_action)
     }
 
-    /// Sign (with the current nonce), record and broadcast the transaction
-    /// `build` makes, or settle the one already recorded for `kind`, and
-    /// wait until it finalizes. See the table in the
-    /// [module docs](crate::ingest_v2::offline).
+    /// Sign (with the current nonce, or the nonce a set-aside pins), record
+    /// and broadcast the transaction `build` makes, or settle the one
+    /// already recorded for `kind`, and wait until it finalizes. See the
+    /// table in the [module docs](crate::ingest_v2::offline).
     pub(super) async fn submit_journaled<F>(
         &self,
         journal: &PublishJournal,
@@ -689,11 +1125,12 @@ where
         build: F,
     ) -> Result<(String, u64), SubmitError>
     where
-        F: Fn(u64) -> Result<String> + Send + Sync,
+        F: Fn(u64, u128) -> Result<String> + Send + Sync,
     {
         let op = kind.op();
+        let mut generation = journal.generation(kind).map_err(SubmitError::unconfirmed)?;
         let recorded = journal
-            .recorded(kind)
+            .read_record(kind, generation)
             .and_then(|rec| match rec {
                 Some(rec) => self
                     .check_recorded(&rec, kind, &journal.merkle_root())
@@ -721,9 +1158,12 @@ where
                 TxStatusV2::Failed { reason, .. } => {
                     return Err(SubmitError::rejected(anyhow!(
                         "{op} {} (nonce {}, recorded in the journal) failed on chain: {reason}. \
-                         A new {op} would pay another fee, so none is signed automatically.",
+                         A new {op} would pay another fee, so none is signed automatically. \
+                         `sum-node publish-recover --kind {}` sets the record aside once the \
+                         chain shows it cannot execute later.",
                         rec.tx_hash,
-                        rec.nonce
+                        rec.nonce,
+                        kind.name()
                     )));
                 }
                 TxStatusV2::Pending | TxStatusV2::Included { .. } => {
@@ -739,26 +1179,52 @@ where
                     return self.wait_journaled(kind, &rec.tx_hash, resend).await;
                 }
                 TxStatusV2::Dropped => {
-                    warn!(tx_hash = %rec.tx_hash, nonce = rec.nonce, "{op}: recorded transaction was dropped; signing a new one");
-                    journal
-                        .set_aside(kind, &rec)
-                        .map_err(SubmitError::unconfirmed)?;
+                    self.set_aside_dropped(journal, kind, generation, &rec)
+                        .await?;
+                    generation += 1;
                 }
             }
         }
 
+        // A record that was set aside may pin its replacement's nonce.
+        let (pinned, replaced) = journal
+            .replacement_terms(kind, generation)
+            .map_err(SubmitError::not_sent)?;
         let nonce = self
             .rpc
             .get_nonce(&self.my_addr_base58)
             .await
             .map_err(SubmitError::not_sent)?;
-        let tx_hex = build(nonce).map_err(SubmitError::not_sent)?;
-        let tx_hash = SignedTransaction::from_hex(&tx_hex)
-            .map_err(|e| {
-                SubmitError::not_sent(anyhow!("{op}: built transaction does not decode: {e}"))
-            })?
-            .hash()
-            .to_hex();
+        if let Some(pinned) = pinned
+            && nonce != pinned
+        {
+            return Err(SubmitError::not_sent(anyhow!(
+                "{op}: the previous {op} was set aside on condition that its replacement uses \
+                 the same nonce {pinned}, so that at most one of them can execute, but the \
+                 account's nonce is now {nonce}. Nothing was sent. `sum-node publish-recover \
+                 --kind {} --witness <tx>` lifts that condition given the finalized \
+                 transaction of this account that used nonce {pinned}.",
+                kind.name()
+            )));
+        }
+        let signed = |fee: u128| -> Result<(String, String), SubmitError> {
+            let tx_hex = build(nonce, fee).map_err(SubmitError::not_sent)?;
+            let tx_hash = SignedTransaction::from_hex(&tx_hex)
+                .map_err(|e| {
+                    SubmitError::not_sent(anyhow!("{op}: built transaction does not decode: {e}"))
+                })?
+                .hash()
+                .to_hex();
+            Ok((tx_hex, tx_hash))
+        };
+        let (mut tx_hex, mut tx_hash) = signed(self.params.fee_per_tx)?;
+        // A replacement at the same nonce and fee would be the same bytes as
+        // the transaction set aside, whose receipt, kept by hash, would
+        // then stand for both. One more base unit of fee makes it a
+        // different transaction; they still share one nonce.
+        if replaced.as_deref() == Some(tx_hash.as_str()) {
+            (tx_hex, tx_hash) = signed(self.params.fee_per_tx + 1)?;
+        }
         let rec = RecordedTx {
             kind: kind.name().to_string(),
             merkle_root: hex0x(&journal.merkle_root()),
@@ -766,7 +1232,9 @@ where
             tx_hash,
             tx_hex,
         };
-        journal.record(kind, &rec).map_err(SubmitError::not_sent)?;
+        journal
+            .record(kind, generation, &rec)
+            .map_err(SubmitError::not_sent)?;
         match self.rpc.send_raw_transaction(&rec.tx_hex).await {
             Ok(returned) if returned != rec.tx_hash => warn!(
                 recorded = %rec.tx_hash,
@@ -783,6 +1251,90 @@ where
             }
         }
         self.wait_journaled(kind, &rec.tx_hash, None).await
+    }
+
+    /// A `Dropped` record is set aside only while the account's nonce is
+    /// still the recorded one, and its replacement is pinned to that nonce:
+    /// the dropped bytes can be sent again by anyone, so the two must
+    /// compete for one nonce. An audited set-aside record is written.
+    async fn set_aside_dropped(
+        &self,
+        journal: &PublishJournal,
+        kind: JournaledTx,
+        generation: u32,
+        rec: &RecordedTx,
+    ) -> Result<(), SubmitError> {
+        let op = kind.op();
+        let nonce = self
+            .rpc
+            .get_nonce(&self.my_addr_base58)
+            .await
+            .map_err(SubmitError::unconfirmed)?;
+        if nonce != rec.nonce {
+            return Err(SubmitError::unconfirmed(anyhow!(
+                "{op} {} (nonce {}, recorded in the journal) was dropped, and the account's \
+                 nonce is now {nonce}. Nothing is signed automatically. `sum-node \
+                 publish-recover --kind {} --witness <tx>` sets the record aside given a \
+                 finalized transaction of this account at nonce {} or above.",
+                rec.tx_hash,
+                rec.nonce,
+                kind.name(),
+                rec.nonce
+            )));
+        }
+        let finalized_height = self
+            .rpc
+            .chain_get_block_height()
+            .await
+            .map_err(SubmitError::unconfirmed)?
+            .height;
+        let set_aside = self.set_aside_record(
+            kind,
+            generation,
+            rec,
+            SetAsideRule::DroppedSameNonce,
+            Some(rec.nonce),
+            SetAsideEvidence {
+                status: status_json(&TxStatusV2::Dropped),
+                finalized_height,
+                account_nonce: nonce,
+                witness: None,
+            },
+        );
+        let path = journal
+            .write_set_aside(kind, &set_aside)
+            .map_err(SubmitError::unconfirmed)?;
+        warn!(
+            tx_hash = %rec.tx_hash,
+            nonce = rec.nonce,
+            set_aside = %path.display(),
+            "{op}: recorded transaction was dropped; signing one new one at the same nonce"
+        );
+        Ok(())
+    }
+
+    fn set_aside_record(
+        &self,
+        kind: JournaledTx,
+        generation: u32,
+        rec: &RecordedTx,
+        rule: SetAsideRule,
+        replacement_nonce: Option<u64>,
+        evidence: SetAsideEvidence,
+    ) -> SetAsideRecord {
+        SetAsideRecord {
+            kind: kind.name().to_string(),
+            merkle_root: rec.merkle_root.clone(),
+            generation,
+            tx_hash: rec.tx_hash.clone(),
+            nonce: rec.nonce,
+            account: self.my_addr_base58.clone(),
+            chain_id: self.params.chain_id,
+            rule: rule.name().to_string(),
+            replacement_nonce,
+            evidence,
+            decided_at_unix_secs: recovery::unix_secs(),
+        }
     }
 
     /// A record is used only for this account, this chain and this root.
@@ -860,10 +1412,13 @@ where
             Ok(height) => Ok((tx_hash.to_string(), height)),
             Err(TxWaitError::Failed { reason, .. }) => Err(SubmitError::rejected(anyhow!(
                 "{op} {tx_hash} failed: {reason}. A new {op} would pay another fee, so none is \
-                 signed automatically."
+                 signed automatically. `sum-node publish-recover --kind {}` sets the record \
+                 aside once the chain shows it cannot execute later.",
+                kind.name()
             ))),
             Err(TxWaitError::Dropped) => Err(SubmitError::rejected(anyhow!(
-                "{op} {tx_hash} dropped; publishing again signs a new one with the current nonce"
+                "{op} {tx_hash} dropped; publishing again signs one new {op} at the same nonce \
+                 if the account has not used it"
             ))),
             Err(TxWaitError::Timeout { last_status }) => {
                 let resend = resend_error
@@ -872,7 +1427,10 @@ where
                 Err(SubmitError::unconfirmed(anyhow!(
                     "{op} {tx_hash} timeout, last status: {last_status:?}{resend}. It is \
                      recorded in the journal and is not signed again while it can still \
-                     execute; publish again to keep waiting"
+                     execute; publish again to keep waiting. If another transaction of this \
+                     account used its nonce, `sum-node publish-recover --kind {} --witness \
+                     <tx>` sets it aside.",
+                    kind.name()
                 )))
             }
             Err(TxWaitError::Rpc(e)) => Err(SubmitError::unconfirmed(e)),
@@ -880,7 +1438,56 @@ where
     }
 }
 
+/// [`IngestOutcome::Failed`] at registration: nothing was registered by
+/// this call.
+fn publish_failed(manifest: Option<DataManifest>, source: anyhow::Error) -> IngestOutcome {
+    IngestOutcome::Failed {
+        stage: IngestStage::Register,
+        manifest,
+        source,
+    }
+}
+
+/// A transaction status as JSON, for a set-aside record.
+fn status_json(status: &TxStatusV2) -> serde_json::Value {
+    serde_json::to_value(status).unwrap_or(serde_json::Value::Null)
+}
+
 // ── Files ───────────────────────────────────────────────────────────────────
+
+/// The UTF-8 file name of `src`, checked to be one safe path component.
+fn utf8_file_name(src: &Path) -> Result<&str> {
+    let file_name = src
+        .file_name()
+        .and_then(OsStr::to_str)
+        .ok_or_else(|| anyhow!("prepare: {} has no UTF-8 file name", src.display()))?;
+    check_file_name(file_name).context("prepare")?;
+    Ok(file_name)
+}
+
+/// The directory a prepared directory is staged in: its parent.
+fn parent_of(dir: &Path) -> &Path {
+    match dir.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    }
+}
+
+/// Rename the complete, synced staging directory to `dir` (which must not
+/// exist or be empty: on Unix, `rename` replaces an empty directory), then
+/// sync the parent.
+fn move_into_place(staging: tempfile::TempDir, dir: &Path) -> Result<()> {
+    fs::rename(staging.path(), dir).with_context(|| {
+        format!(
+            "prepare: move {} into place at {}",
+            staging.path().display(),
+            dir.display()
+        )
+    })?;
+    // The staging name no longer exists; keep `TempDir` from removing it.
+    let _ = staging.keep();
+    sync_dir(parent_of(dir))
+}
 
 /// A new temporary directory in `parent` that, on Unix, only the current
 /// user can open (mode 0700).
@@ -907,9 +1514,8 @@ fn create_private_dir(path: &Path) -> Result<()> {
         .with_context(|| format!("create {}", path.display()))
 }
 
-/// Create `path` (which must not exist; mode 0600 on Unix), fill it with
-/// `write`, and sync it.
-fn write_new_file(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+/// Create `path`, which must not exist, for writing; mode 0600 on Unix.
+fn create_new_private_file(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -917,7 +1523,13 @@ fn write_new_file(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) 
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(path)?;
+    options.open(path)
+}
+
+/// Create `path` (which must not exist; mode 0600 on Unix), fill it with
+/// `write`, and sync it.
+fn write_new_file(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+    let mut file = create_new_private_file(path)?;
     write(&mut file)?;
     file.sync_all()
 }
@@ -928,6 +1540,15 @@ fn is_empty_dir(path: &Path) -> Result<bool> {
             .with_context(|| format!("read {}", path.display()))?
             .next()
             .is_none())
+}
+
+/// The contents of `path`, or `None` if it does not exist.
+fn read_if_exists(path: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("journal: read {}", path.display())),
+    }
 }
 
 /// Make the entries of `dir` durable (Unix; elsewhere a no-op).

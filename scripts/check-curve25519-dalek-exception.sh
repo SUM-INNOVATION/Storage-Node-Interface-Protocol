@@ -58,6 +58,7 @@ BUILD_PATHS=".github/workflows/ci.yml
 .github/workflows/aarch64-musl.yml
 .github/workflows/platform-validation.yml
 .github/workflows/reassignment-refetch-e2e.yml
+.github/workflows/offline-publication-e2e.yml
 .github/workflows/release-local-mirror-e2e.yml
 Makefile
 scripts/platform-validation.sh
