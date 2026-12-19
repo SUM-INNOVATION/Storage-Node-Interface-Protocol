@@ -1,0 +1,128 @@
+# Route-cut acceptance run for the controlled-network controls (SNIP #79):
+# scripts/acceptance/route-cut.sh on a fresh GitHub-hosted runner.
+#
+# The runner builds three network namespaces on the runner itself (no other
+# host is involved): the host side runs the chain's synthetic five-validator
+# devnet at SUMCHAIN_COMMIT (chain id 1337; throwaway keys generated on the
+# runner, never committed, printed or uploaded), three archives and an
+# unrestricted control client; a router namespace exposes one relay address
+# DNATed to the archives; a client namespace runs the restricted client
+# (`--mdns off`, `--outbound-allow` = the relay address only). The relay
+# path is then cut with an nftables drop rule for `cut_secs` (at least 120),
+# the restricted client must fail, the control must succeed at the start and
+# the end of the cut, and after restoration transfers must succeed again.
+# See docs/acceptance/route-cut.md.
+#
+# Two steps: `selftest` checks the namespaces, DNAT, cut and counters in
+# about a minute, before the long builds; `run` does the whole run. The job
+# summary shows each REPORT.md, and the evidence directory (logs, counters,
+# samples, report; no key material) is uploaded as an artifact.
+#
+# Triggers: manual dispatch, and pull requests to main that change the
+# runner. Not a required check. Read-only token, no secrets, no production
+# endpoint or peer. Third-party actions are pinned to the full commit SHAs
+# the other workflows already use.
+
+name: route-cut E2E
+
+on:
+  workflow_dispatch:
+    inputs:
+      cut_secs:
+        description: "How long the configured path is cut, in seconds (at least 120)"
+        required: false
+        default: "128"
+  pull_request:
+    branches: [main]
+    paths:
+      - 'scripts/acceptance/route-cut.sh'
+      - 'scripts/acceptance/route-cut-tool.py'
+      - '.github/workflows/route-cut-e2e.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: route-cut-e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  SUMCHAIN_COMMIT: d8130ead3b77f38eff6eeb82b4e68bb1aca8e3b2
+
+jobs:
+  route-cut:
+    name: route cut (network namespaces, synthetic sum-chain devnet)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: Checkout SNIP
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - name: Checkout sum-chain at SUMCHAIN_COMMIT
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          repository: SUM-INNOVATION/sum-chain
+          ref: ${{ env.SUMCHAIN_COMMIT }}
+          path: sum-chain
+          persist-credentials: false
+
+      - name: Install Rust toolchain (stable)
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9  # v1
+        with:
+          toolchain: stable
+
+      - name: Restore cargo cache
+        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4  # v2.9.1
+
+      - name: Tools
+        run: |
+          if ! command -v nft >/dev/null 2>&1 && ! sudo -n sh -c 'command -v nft' >/dev/null 2>&1; then
+            sudo apt-get update -q
+            sudo apt-get install -y -q --no-install-recommends nftables
+          fi
+          uname -r
+          ip -V
+          sudo -n nft --version
+          docker version
+          docker compose version
+          cargo --version
+          python3 --version
+
+      - name: Network self-test (namespaces, DNAT, cut, counters)
+        env:
+          ROUTECUT_OUT: ${{ runner.temp }}/route-cut-selftest
+        run: scripts/acceptance/route-cut.sh selftest
+
+      - name: Build sum-node (release)
+        run: cargo build --locked --release -p sum-node --bin sum-node
+
+      - name: Route-cut run
+        env:
+          SUMCHAIN_DIR: ${{ github.workspace }}/sum-chain
+          ROUTECUT_SUM_NODE: ${{ github.workspace }}/target/release/sum-node
+          ROUTECUT_CUT_SECS: ${{ inputs.cut_secs || '128' }}
+          ROUTECUT_OUT: ${{ runner.temp }}/route-cut
+        run: scripts/acceptance/route-cut.sh run
+
+      - name: Reports to the job summary
+        if: always()
+        run: |
+          for d in "$RUNNER_TEMP/route-cut-selftest" "$RUNNER_TEMP/route-cut"; do
+            if [ -f "$d/REPORT.md" ]; then
+              cat "$d/REPORT.md" >>"$GITHUB_STEP_SUMMARY"
+            fi
+          done
+
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: route-cut-evidence-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/route-cut-selftest
+            ${{ runner.temp }}/route-cut
+          if-no-files-found: warn
+          retention-days: 30

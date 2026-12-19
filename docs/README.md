@@ -41,6 +41,7 @@ directory is where the material lives once you want depth.
 | [`security/`](security/) | Privacy audit, threat model |
 | [`compatibility/`](compatibility/) | Platform support matrix |
 | [`release/`](release/) | Release checklist, versioning |
+| [`acceptance/`](acceptance/) | End-to-end acceptance runs: the controlled-network route cut ([`acceptance/route-cut.md`](acceptance/route-cut.md)) |
 | [`status/`](status/) | Current implementation-status matrix |
 | [`roadmap/`](roadmap/) | Forward-looking, planned but not implemented |
 | [`archive/`](archive/) | Historical planning documents, non-normative |
