@@ -464,6 +464,28 @@ that is the next gate.
 
       This is the line copy-pasted into the README; if it does
       not work after publish, no user can install vX.Y.Z.
+- [ ] Native arm64 systemd acceptance (#58). The same dispatch of
+      `release-install-smoke.yml` runs its `arm64-systemd` job on a fresh
+      `ubuntu-24.04-arm` runner. Pass the digest of the
+      `linux-aarch64` tarball recorded at publication as
+      `aarch64_sha256`. The job, through
+      [`scripts/arm64-systemd-acceptance.sh`](../../scripts/arm64-systemd-acceptance.sh),
+      uses the published assets only (nothing is built):
+      1. it installs the release with the published `install.sh`, after
+         verifying `SHA256SUMS` and the tarball's digest against its line;
+      2. it checks `file` (static ELF aarch64) and `sum-node --version`;
+      3. it runs the read-only `e2e-helper smoke --require-v2`;
+      4. it runs `sum-node listen` as a systemd service with no key file
+         and no peers, checks that the service is still active after the
+         hold time, stops it and checks for a clean, graceful exit.
+
+      Keep the run URL and the job's report as evidence. A GitHub-hosted
+      VM is not robot hardware; see the next item.
+- [ ] **Physical robot deployment testing: separate and non-blocking.**
+      A run of the release on robot hardware, under the robot image's own
+      systemd unit, is recorded on its own when it happens. It does not
+      gate the release or the acceptance above, and its absence is not a
+      release failure.
 
 ## 9. Post-release
 
