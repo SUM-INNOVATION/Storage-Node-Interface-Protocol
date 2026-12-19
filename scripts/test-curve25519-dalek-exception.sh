@@ -4,9 +4,11 @@
 # RUSTSEC-2026-0620 exception broken in a copy. No network; needs awk, grep,
 # sed, rustc (stable) and mktemp. Each case runs with an empty CARGO_HOME, so
 # the result does not depend on the cargo configuration of the machine.
+# GUARD_SH selects the shell that runs the guard (default: sh).
 set -u
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 GUARD="$HERE/scripts/check-curve25519-dalek-exception.sh"
+GUARD_SH="${GUARD_SH:-sh}"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/curve-guard.XXXXXX")" || exit 1
 WORK="$(cd "$WORK" && pwd)"
 trap 'rm -rf "$WORK"' EXIT INT TERM
@@ -18,16 +20,18 @@ FILES="Cargo.lock rust-toolchain.toml .cargo/audit.toml
 .github/workflows/reassignment-refetch-e2e.yml
 .github/workflows/offline-publication-e2e.yml
 .github/workflows/release-local-mirror-e2e.yml
+.github/workflows/route-cut-e2e.yml
 Makefile
 scripts/platform-validation.sh
-scripts/local-mirror-e2e.sh"
+scripts/local-mirror-e2e.sh
+scripts/acceptance/route-cut.sh"
 failures=0
 n=0
 
 # A fresh copy of the files the guard reads, an empty CARGO_HOME, and no cargo
 # configuration in the copy's parent directory.
 fresh() {
-  rm -rf "$WORK/t" "$WORK/home" "$WORK/.cargo"; mkdir -p "$WORK/t" "$WORK/home"
+  rm -rf "${WORK:?}/t" "${WORK:?}/home" "${WORK:?}/.cargo"; mkdir -p "$WORK/t" "$WORK/home"
   for f in $FILES; do
     mkdir -p "$WORK/t/$(dirname "$f")"
     cp "$HERE/$f" "$WORK/t/$f"
@@ -42,7 +46,8 @@ edit() { f="$WORK/t/$1"; shift; sed "$@" "$f" > "$f.new" && mv "$f.new" "$f"; }
 expect() {
   want="$1"; name="$2"; why="$3"; shift 3
   n=$((n + 1))
-  if env CARGO_HOME="$WORK/home" "$@" CURVE_GUARD_ROOT="$WORK/t" sh "$GUARD" > "$WORK/out" 2>&1; then got=pass; else got=fail; fi
+  # shellcheck disable=SC2086 # GUARD_SH may carry options, e.g. "bash --posix"
+  if env CARGO_HOME="$WORK/home" "$@" CURVE_GUARD_ROOT="$WORK/t" $GUARD_SH "$GUARD" > "$WORK/out" 2>&1; then got=pass; else got=fail; fi
   if [ "$got" = "$want" ] && grep -Fq -- "$why" "$WORK/out"; then
     echo "ok $n - $name ($got)"
   else
@@ -112,6 +117,25 @@ expect fail "a release workflow sets RUSTC" "release.yml names a compiler overri
 
 fresh; rm "$WORK/t/.github/workflows/release.yml"
 expect fail "a build path is missing" "build path .github/workflows/release.yml is missing"
+
+# Fail closed: a check whose command errors or crashes must fail the guard,
+# not read as "nothing found". Each case puts a stand-in that dies of SIGSEGV
+# first on PATH.
+REAL_GREP="$(command -v grep)"; REAL_SED="$(command -v sed)"
+mkdir -p "$WORK/crash-grep" "$WORK/crash-printenv" "$WORK/crash-sed"
+printf '#!/bin/sh\ncase "$*" in *target-cpu*) kill -SEGV $$ ;; esac\nexec "%s" "$@"\n' "$REAL_GREP" > "$WORK/crash-grep/grep"
+printf '#!/bin/sh\nkill -SEGV $$\n' > "$WORK/crash-printenv/printenv"
+printf '#!/bin/sh\ncase "$*" in *default-toolchain*) kill -SEGV $$ ;; esac\nexec "%s" "$@"\n' "$REAL_SED" > "$WORK/crash-sed/sed"
+chmod +x "$WORK/crash-grep/grep" "$WORK/crash-printenv/printenv" "$WORK/crash-sed/sed"
+
+fresh
+expect fail "the flag checks' grep crashes" "grep failed (status" PATH="$WORK/crash-grep:$PATH"
+
+fresh
+expect fail "RUSTC is set while printenv crashes" "RUSTC is set (/opt/other/bin/rustc)" PATH="$WORK/crash-printenv:$PATH" RUSTC=/opt/other/bin/rustc
+
+fresh; edit .github/workflows/release.yml -e 's/toolchain: stable/toolchain: custom-avx/'
+expect fail "release.yml installs a custom toolchain while the toolchain reader crashes" "reading the toolchains of .github/workflows/release.yml failed" PATH="$WORK/crash-sed:$PATH"
 
 if [ "$failures" -ne 0 ]; then
   echo "curve25519-dalek exception guard self-test: $failures of $n case(s) failed"

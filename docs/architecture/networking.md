@@ -211,6 +211,13 @@ These are log lines on the binary's usual log output. The `merkle_root:`
 and `lifecycle:` lines and the exit statuses of `ingest-v2` and
 `resume` are unchanged.
 
+**Acceptance run.** [`docs/acceptance/route-cut.md`](../acceptance/route-cut.md)
+describes an end-to-end run on one Linux host: a restricted client keeps
+to its single configured path, fails while that path is cut for at least
+120 s although the archives' own addresses stay reachable, and recovers
+when the path is restored, while an unrestricted control client keeps
+using the archives.
+
 **Limits.** The policy is fixed for the life of the process. A refused
 inbound connection has reached the node's socket before it is refused:
 the kernel accepts the TCP connection or receives the QUIC handshake,
