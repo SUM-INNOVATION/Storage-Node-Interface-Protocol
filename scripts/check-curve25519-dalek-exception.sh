@@ -61,9 +61,11 @@ BUILD_PATHS=".github/workflows/ci.yml
 .github/workflows/platform-validation.yml
 .github/workflows/reassignment-refetch-e2e.yml
 .github/workflows/release-local-mirror-e2e.yml
+.github/workflows/route-cut-e2e.yml
 Makefile
 scripts/platform-validation.sh
-scripts/local-mirror-e2e.sh"
+scripts/local-mirror-e2e.sh
+scripts/acceptance/route-cut.sh"
 # Tokens that would select or enable a vector backend, or force a CPU.
 FLAG_TOKENS='curve25519_dalek_backend|target-cpu|target-feature|avx512'
 # Tokens that would move a build off a stable toolchain.
