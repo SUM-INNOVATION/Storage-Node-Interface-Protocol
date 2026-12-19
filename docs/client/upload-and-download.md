@@ -207,6 +207,98 @@ file's owner can submit; the chain enforces that too.
   before it has fetched its chunks is a separate, unratified protocol
   decision.
 
+## Fee deposit policy
+
+Refs [#56](https://github.com/SUM-INNOVATION/Storage-Node-Interface-Protocol/issues/56).
+The fee deposit is the Koppa, in base units (1 Koppa =
+1,000,000,000 base units), that `RegisterFilePendingV2` moves from the
+owner's balance into the file's fee pool. **The default is 0**, and
+SNIP never sets a deposit unless the caller asks for one.
+
+### The knobs
+
+| Surface | Setting | Default |
+|---|---|---|
+| CLI | `sum-node ingest-v2 --fee-deposit <base units>` | `0` |
+| Environment | `SUM_FEE_DEPOSIT` (read by `--fee-deposit`) | unset → `0` |
+| Library | `IngestParamsDefaults { fee_deposit, ..Default::default() }` passed to `IngestParams::from_chain_params`, or `IngestParams::fee_deposit` directly | `0` |
+
+The library value applies to every registration the `IngestPipeline`
+signs: `ingest`, `ingest_private` and `publish_prepared`
+([`library.md`](library.md#fee-deposit), [`offline.md`](offline.md)).
+The deposit is fixed at registration: `resume` does not change it, and
+a V2 file's pool cannot be topped up later (the chain's
+`TopUpFeePool` applies to V1 files only).
+
+### What a deposit does
+
+- **It makes the file a challenge candidate.** The chain challenges
+  only Active V2 files with a positive fee pool. A file with a zero
+  deposit is never challenged and pays archives nothing.
+- **It pays for answered challenges.** Each valid proof pays the
+  challenged archive the smaller of the pool and 10 Koppa
+  (`CHALLENGE_REWARD`) from the pool. When the pool reaches 0 the file
+  is no longer challenged. A deposit therefore funds at most
+  `ceil(deposit / 10 Koppa)` answered challenges over the file's life;
+  it sets how many answers are paid, not how often the file is
+  challenged.
+- **A missed challenge does not touch the pool.** The archive is
+  slashed 5% of its stake and set to `Slashed`; the pool stays for
+  later challenges.
+- **It only works where V2 challenges run.** V2 files are challenged
+  only on a chain where one of the V2 challenge paths is active:
+  assignment targeting (`por_assignment_targeting_enabled_from_height`)
+  or the assignment-aware scheduler
+  (`assignment_aware_por_scheduler_enabled_from_height`). A node
+  reports its activation heights through `chain_getActivationStatus`.
+  Where neither is active, a V2 deposit stays locked and pays nothing.
+
+### What a deposit does not buy
+
+- **Proof that the bytes are kept.** A storage proof demonstrates
+  knowledge of the chunk's hash and Merkle path, not possession of the
+  chunk's bytes
+  ([What a valid proof shows](../protocol/proof-of-retrievability.md#what-a-valid-proof-shows)).
+  A deposit pays archives for answering challenges; it does not prove
+  that they still store the file, and a record of answered challenges
+  is not evidence that its bytes exist. For a file whose durability
+  matters, keep its source and confirm it is retrievable by
+  downloading it.
+- **More copies or faster service.** Replication (`R`), assignment,
+  activation and downloads are the same at any deposit.
+- **Audit after the pool is spent.** Once the pool is drawn down to
+  0, the file is no longer challenged.
+- **A refund once the file is Active.** No V2 operation returns the
+  pool of an Active file; whatever is not paid out to archives stays
+  locked. Only a `Pending` file can be abandoned: `sum-node abandon`
+  (`AbandonFileV2`), admissible after `activation_grace_blocks` past the
+  file's `created_at`, refunds the pool minus the chain's
+  `abandonment_fee_percent` (10% by default, so 90% is refunded); the
+  retained part is not returned. See [Recovery](#recovery).
+
+### When to set a nonzero deposit
+
+- **Keep the default of 0** for files that do not need durability
+  incentives: temporary or re-creatable files, and files kept
+  elsewhere.
+- **Public files that need durability incentives:** set a nonzero
+  deposit, on a chain where V2 challenges run (above). Size it as the
+  number of answered challenges you want to fund times 10 Koppa, and
+  read the limits above first: the deposit buys challenges and
+  payments, not proof of storage, and none of it comes back once the
+  file is Active. A pack of small files shares one pool
+  ([`batching.md`](batching.md)).
+- **Private files: keep the deposit at 0 for now.** An archive answers
+  a challenge on a Private chunk only from the leaf and path it recorded
+  when it accepted the chunk's push (SNIP `v0.4.0-rc5` and later); a
+  Private chunk pushed to an earlier version cannot be answered until
+  the owner pushes it again (`sum-node repush`, checked on the archive
+  with `sum-node repush-audit`; see
+  [`../operator/repush-repair.md`](../operator/repush-repair.md)), and an
+  unanswered challenge slashes the archive. This guidance will be
+  revisited once the archives that hold Private files run a version
+  that records push proofs and older Private chunks have been re-pushed.
+
 ## Download
 
 ```bash

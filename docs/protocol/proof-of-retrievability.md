@@ -1,21 +1,25 @@
 # Proof of Retrievability (PoR)
 
-Storage archives on SNIP are held accountable for keeping the data
-they agreed to hold. The SUM Chain periodically challenges an archive
-to produce a Merkle proof for a specific chunk of a specific file;
-failure to submit a valid proof within a bounded window slashes the
-archive's stake. This document is the authoritative source of truth
-for how challenge targeting, challenge scheduling, and the SNIP-side
-responder work today.
+The SUM Chain periodically challenges a storage archive to produce a
+Merkle proof for a specific chunk of a specific file; failure to
+submit a valid proof within a bounded window slashes the archive's
+stake. A valid proof demonstrates knowledge of the chunk's hash and
+Merkle path, not possession of the chunk's bytes: see
+[What a valid proof shows](#what-a-valid-proof-shows) for what that
+means for durability. This document is the authoritative source of
+truth for how challenge targeting, challenge scheduling, and the
+SNIP-side responder work today.
 
 > **A note on terminology.** Some upstream `sum-chain` issues use the
 > phrase *"Proof-of-Retention"* in their titles. SNIP itself uses
 > *"Proof of Retrievability"* (abbreviated **PoR**) throughout — the
-> chain-side function is `SubmitStorageProof`, and the property being
-> proven is that the archive can retrieve the requested chunk on
-> demand, not simply that it stored the chunk once. Upstream titles
-> are preserved verbatim when cited; SNIP prose consistently uses
-> "Proof of Retrievability" / "PoR".
+> chain-side function is `SubmitStorageProof`, and the property the
+> mechanism aims at is that the archive can retrieve the requested
+> chunk on demand, not simply that it stored the chunk once. The
+> current proof does not establish that property on its own (see
+> [What a valid proof shows](#what-a-valid-proof-shows)). Upstream
+> titles are preserved verbatim when cited; SNIP prose consistently
+> uses "Proof of Retrievability" / "PoR".
 
 ## Two mechanisms, one system
 
@@ -72,10 +76,13 @@ chain commit is the load-bearing reference.
 
 ### When `assignment_targeting` is disabled
 
-- The generator falls back to the pre-#97 selection: the target is
+- The generator falls back to the pre-#97 selection, which draws only
+  from funded **V1** files: no V2 file is challenged on this path,
+  whatever its fee deposit (`generate_challenge_with_targets` in
+  `sum-chain:crates/state/src/storage_metadata.rs`). The target is
   drawn uniformly from all active archives, regardless of assignment.
 - Consequence for archives: an active archive may be challenged for a
-  chunk it was never assigned to hold. To answer the challenge in
+  chunk of a V1 file it was never assigned to hold. To answer the challenge in
   time, the archive would need to fetch the chunk from a peer (via
   the discovery mechanisms described in
   [`../architecture/networking.md`](../architecture/networking.md))
@@ -84,8 +91,10 @@ chain commit is the load-bearing reference.
 ### V1 legacy path
 
 Files registered on the V1 path (`sum-node --client ingest`,
-without the `V2` suffix) continue to use the pre-#97 selection
-regardless of gate state. This path exists for backwards
+without the `V2` suffix) are challenged only through the pre-#97
+selection, that is, while the V2 challenge paths are off; at or above
+the assignment-targeting gate the generator draws only from V2 files.
+This path exists for backwards
 compatibility with V1 files that predate chain-plan v3.2 and is not
 the mainnet write path today.
 
@@ -172,6 +181,88 @@ files are answered from the manifest as before.
 Operational tuning surface — CLI: `--por-poll-secs` (default 10 s;
 env `SUM_POR_INTERVAL`). See [`../reference/cli.md`](../reference/cli.md).
 
+## What a valid proof shows
+
+**Limitation of the current protocol
+([#59](https://github.com/SUM-INNOVATION/Storage-Node-Interface-Protocol/issues/59)).**
+A storage proof demonstrates knowledge of the challenged chunk's hash
+and its Merkle path. It does not demonstrate possession of the chunk's
+bytes.
+
+**What the chain checks.** `SubmitStorageProof` carries
+`challenge_id`, `merkle_root`, `chunk_index`, `chunk_hash` and
+`merkle_path` (built by `build_submit_proof_tx` in
+[`tx_builder`](../../crates/sum-node/src/tx_builder.rs)). The chain's
+`execute_submit_proof` (`sum-chain:crates/state/src/storage_metadata.rs`)
+checks that the sender is the challenge's target, that the challenge
+has not expired, that the root and index are the challenged ones, that
+the path has the length the file's chunk count requires, and that
+`chunk_hash` and `merkle_path` hash up to the registered `merkle_root`
+at `chunk_index` (for a one-chunk file, that `chunk_hash` equals the
+root). No chunk bytes reach the chain.
+
+**What a valid proof shows:** that, before the deadline, the target
+archive's key signed a chunk hash and a path that lead to the file's
+registered root at the challenged position.
+
+**What it does not show:**
+- that the archive, or anyone, holds the chunk's bytes when it
+  answers. A chunk's hash and path are fixed when the file is
+  registered, and producing them does not require the bytes;
+- that more than one copy of the chunk exists;
+- anything about a file the chain no longer challenges: only Active
+  files with a positive fee pool are challenged, and each answered
+  challenge draws on that pool (see
+  [Fee deposit policy](../client/upload-and-download.md#fee-deposit-policy)).
+
+**Consequence for durability.** The reward and the slash hold an
+archive to answering its challenges on time. They do not make keeping
+the bytes the only way to be paid or to avoid a slash, so a record of
+answered challenges is evidence that a file's archives are live and
+answering, not evidence that its bytes still exist. Durability today
+rests on archives running SNIP's storage and responder as published,
+on replication across each chunk's `R` assigned archives, and on the
+checks below, not on the proof itself.
+
+**Current mitigations.**
+- **The published responder answers only from bytes it holds.**
+  [`build_answer`](../../crates/sum-node/src/por_worker.rs) reads the
+  challenged chunk from the local store and sends nothing if it is
+  missing or unreadable. From a Public manifest, the submitted hash is
+  computed from the bytes read, so a corrupted chunk gives an answer
+  the chain rejects; from a recorded push proof
+  (`answer_from_pushed_proof`), it answers only if the stored bytes
+  hash to the recorded leaf. On an archive running this responder, a
+  lost or corrupted chunk therefore ends in a missed challenge and a
+  slash: PoR detects accidental loss there. It does not detect an
+  archive whose software answers without the bytes.
+- **Archives can check themselves.** `sum-node repush-audit`
+  ([`../operator/repush-repair.md`](../operator/repush-repair.md);
+  [`crates/sum-node/src/repair_audit.rs`](../../crates/sum-node/src/repair_audit.rs))
+  builds, read-only, the answer the responder would send for every
+  chunk the latest epoch assigns the archive, for an explicit
+  inventory, and checks it with the chain's verifier. The answer is
+  built from the stored bytes, so a missing or altered chunk fails.
+- **Integrity at push and download.** An archive verifies every pushed
+  chunk against its Merkle proof before storing or attesting it
+  ([`crates/sum-node/src/push_validator.rs`](../../crates/sum-node/src/push_validator.rs)),
+  and `sum-node download` checks every chunk it receives against its
+  content identifier ([`crates/sum-node/src/download.rs`](../../crates/sum-node/src/download.rs)).
+  A download is an end-to-end check that a file is still retrievable;
+  it is the check an owner can run for a file whose durability
+  matters.
+- **Chain-side rules.** Only the challenge's target can answer, within
+  the deadline; a missed challenge slashes 5% of the target's stake
+  and sets it to `Slashed`; with assignment targeting on, challenges
+  go only to archives assigned the chunk.
+- **Owner practice.** Keep the source of any file whose durability
+  matters: it is also what `sum-node repush` needs to repair a file's
+  archives.
+
+A proof that requires the chunk bytes is a planned V2 change; its
+acceptance criteria are in
+[`../roadmap/roadmap.md`](../roadmap/roadmap.md#byte-possession-storage-proofs).
+
 ## Operator implications
 
 Provisioning an archive depends on the current gate state on the
@@ -184,7 +275,8 @@ the difference lies in what workload the archive must handle.
   for the archive's L1 address at the current active-node count.
   Off-assignment chunks are not challenged for this archive.
 - **Gate off (uniform targeting).** An archive may be asked to prove
-  any chunk of any funded V2 file (or V1 file, always). The archive
+  any chunk of any funded V1 file; V2 files are not challenged on this
+  path. The archive
   must be able to fetch an unassigned chunk from a peer and submit a
   valid Merkle proof within `CHALLENGE_TTL_BLOCKS` blocks, or accept
   the slash. Disk provisioning for the assigned set remains the

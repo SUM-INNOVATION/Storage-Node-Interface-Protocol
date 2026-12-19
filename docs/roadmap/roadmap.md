@@ -184,6 +184,104 @@ Explicitly deferred; see the same "Not planned for v0.4.x" section
 of the compatibility doc. WSL2 remains the documented Windows
 client path.
 
+## V2 storage protocol (chain changes; not scheduled)
+
+### Byte-possession storage proofs
+
+Tracked in
+[#59](https://github.com/SUM-INNOVATION/Storage-Node-Interface-Protocol/issues/59).
+Today's storage proof demonstrates knowledge of a chunk's hash and
+Merkle path, not possession of its bytes; the current protocol keeps
+it, with the limitation documented in
+[`../protocol/proof-of-retrievability.md`](../protocol/proof-of-retrievability.md#what-a-valid-proof-shows).
+This item replaces it with a proof that requires the chunk bytes. It
+needs a `sum-chain` consensus change (a new proof operation behind an
+activation height) and a matching SNIP responder. No mechanism has
+been chosen and no date is set.
+
+**Acceptance criteria.** Each criterion names the evidence that shows
+it is met.
+
+1. **The proof requires the bytes.** The verified statement depends on
+   content of the challenged chunk selected by challenge randomness,
+   and binds it to the chunk's registered commitment, so it cannot be
+   computed from the file's hashes and Merkle paths alone. Evidence:
+   chain-side tests in which an answer built from every chunk hash and
+   path of the file, without the bytes, is rejected, for a Public file,
+   a Private file and a one-chunk file.
+2. **Freshness.** Each challenge's randomness is not known before the
+   block that emits the challenge, and an answer is valid only for the
+   challenge it names, within that challenge's response window. The
+   chosen randomness source and how far a block producer can influence
+   it are documented. Evidence: a test that resubmits an earlier valid
+   answer for the same chunk against a later challenge and is rejected,
+   and a test that an answer after the window is rejected.
+3. **Bound for partial holding.** A stated upper bound on the chance
+   that an archive holding only a fraction of a chunk passes one
+   challenge (for example `ρ^k` for `k` sampled pieces), with its
+   parameters committed in the chain's consensus configuration.
+   Evidence: a seeded statistical test at held fractions of 0.5 and 0.9
+   over at least 1,000 challenges each, whose pass rate is consistent
+   with the bound.
+4. **Verifier cost.** Measured on validator-class hardware: one proof
+   transaction fits the chain's transaction size limit with margin;
+   the answers to the largest number of challenges the chain can emit
+   in one interval fit in one block under `max_block_bytes`; worst-case
+   verification time per proof and per block is published. Evidence:
+   a benchmark report with the figures and the hardware.
+5. **Prover cost.** SNIP builds an answer for a Public and a Private
+   chunk, cold and warm, at a 99th-percentile latency under 10% of the
+   response window on the reference archive hardware. Evidence: a
+   benchmark report.
+6. **Refusal and success, end to end.** On a local-mirror devnet with
+   the new activation height set at genesis: archives that hold the
+   bytes answer and are paid, for Public and Private files; an archive
+   that holds only the file's hashes and paths, without the bytes,
+   fails its challenge and is slashed; a file with a zero deposit is
+   never challenged. Evidence: a CI or recorded mirror run with these
+   outcomes asserted.
+7. **Conformance and negative vectors.** Proof construction and
+   verification vectors generated with an independent implementation
+   of the hash, checked by both the `sum-chain` verifier and the SNIP
+   prover, covering every chunk-length edge case (one byte, sizes
+   around each piece boundary, a full 1 MiB chunk, the last partial
+   chunk, a Private ciphertext chunk). Negative vectors: forged,
+   missing, extra or reordered pieces, wrong lengths and out-of-range
+   indices, all rejected.
+8. **Private files without keys.** An archive proves over the
+   ciphertext it stores, without the file key. The documentation
+   states what each answer publishes on chain (for example, how many
+   bytes of Public plaintext or Private ciphertext), and that exposure
+   is accepted or bounded before activation.
+9. **Compatibility and migration.** The new proof is a new operation
+   appended to the operation enums, so existing variant indices and
+   `SubmitStorageProof` stay decodable. Challenges emitted before the
+   activation height keep the current rule until they expire; those
+   emitted at or after it accept only the new proof. Either no
+   existing file needs re-registration, or the migration for existing
+   files is specified. The new `sumchain-wire` release is pinned by
+   SNIP and recorded in
+   [`../reference/chain-compat.md`](../reference/chain-compat.md).
+   Archives able to answer the new proof are released and running on
+   the assigned archives, and existing Private chunks re-pushed
+   (`sum-node repush`, checked with `repush-audit`), before the
+   activation height.
+10. **Activation and governance.** The activation height is an
+    `Option<u64>` that defaults to none (dormant), appended to the
+    chain's activation list, and readable from the chain's activation
+    status. It is set through the chain's process for consensus
+    changes, with all validators upgraded in one window, and only after
+    criteria 1 to 9 are met and an independent cryptographic review of
+    the verifier is complete.
+11. **Documentation.**
+    [`../protocol/proof-of-retrievability.md`](../protocol/proof-of-retrievability.md)
+    states what the new proof shows and does not, and the client and
+    operator guides are updated.
+
+**Not in scope.** Proving that `R` distinct copies exist, and
+preventing an archive from fetching the bytes from another holder
+within the response window. Both remain limitations after this item.
+
 ## How to add to this file
 
 - If the item has an upstream issue, link it in the first
