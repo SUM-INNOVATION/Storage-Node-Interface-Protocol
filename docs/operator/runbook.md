@@ -185,7 +185,7 @@ Expected output (eyeball — exact text matters):
 
 ```text
 smoke target: https://rpc.sumchain.io
-[1/2] chain_getChainParams ........... OK (chain_id=1, R=3, v2_enabled_from_height=Some(5200000))
+[1/2] chain_getChainParams ........... OK (chain_id=1, R=3, v2_enabled_from_height=Some(5200000), block_time_ms=3000, finality_depth=6)
 [2/2] chain_getBlockHeight ........... OK (finalized height=<N>, finality=finalized)
 V2 state: ENABLED_FROM_HEIGHT (v2_enabled_from_height=Some(5200000) → enabled at height 5200000)
 
