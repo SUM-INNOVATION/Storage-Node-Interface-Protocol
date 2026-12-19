@@ -117,6 +117,8 @@ example above, sets it to `0`. A file with no fee pool is never
 challenged, so archives earn nothing for it. To lock a deposit, pass
 `IngestParamsDefaults { fee_deposit, ..Default::default() }` to
 `IngestParams::from_chain_params`. The owner's balance must cover it.
+When to set a nonzero deposit, what it buys and what it does not:
+[Fee deposit policy](upload-and-download.md#fee-deposit-policy).
 
 For a Private file the root is over the ciphertext under a fresh key,
 so it differs on every call and is known only after `ingest_private`

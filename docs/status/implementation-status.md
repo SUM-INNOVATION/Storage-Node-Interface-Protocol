@@ -29,6 +29,7 @@ wins.
 | Bounded coverage scheduling | **Planned / design-only** | Upstream `sum-chain` issue #81; `sum-chain:docs/specs/snip-assignment-aware-por-scheduling.md` | Separate mechanism from targeting. When it lands, archive-side responder behavior does not change. |
 | V1 file lifecycle (legacy `ingest`) | Shipped | [`crates/sum-node/src/main.rs`](../../crates/sum-node/src/main.rs) `run_ingest` | Backwards-compatibility only. New files should register via V2. |
 | PoR responder (`PorWorker`) | Shipped | [`crates/sum-node/src/por_worker.rs`](../../crates/sum-node/src/por_worker.rs); [`../protocol/proof-of-retrievability.md`](../protocol/proof-of-retrievability.md) | Protocol-version-agnostic. |
+| Storage proof that requires the chunk bytes (byte possession, SNIP #59) | **Planned** (needs a `sum-chain` consensus change; not scheduled) | [`../roadmap/roadmap.md`](../roadmap/roadmap.md#byte-possession-storage-proofs); [`../protocol/proof-of-retrievability.md`](../protocol/proof-of-retrievability.md#what-a-valid-proof-shows) | Today's proof demonstrates knowledge of a chunk's hash and Merkle path, not possession of its bytes. The current protocol keeps it, with that limitation documented. |
 
 ## Networking
 

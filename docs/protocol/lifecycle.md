@@ -47,7 +47,7 @@ Before any file storage can happen, each storage node must register itself on th
 
 2. N1 creates a transaction: `TxPayload::NodeRegistry(Register { role: ArchiveNode })`. This says: "I want to be recognized as a storage node."
 
-3. N1 must include a stake — a minimum of 1 Koppa locked as collateral. This stake exists as a financial threat: if N1 later fails to prove it holds data when challenged, the validators will destroy a percentage of this stake.
+3. N1 must include a stake — a minimum of 1 Koppa locked as collateral. This stake exists as a financial threat: if N1 later fails to answer a storage challenge in time, the validators will destroy a percentage of this stake.
 
 4. N1 signs the transaction with its Ed25519 private key (proving it controls this address) and broadcasts it to Val 1 or Val 2.
 
@@ -169,7 +169,7 @@ Alice now needs the blockchain to officially recognize this file. She creates an
 - `chunk_count`: 10
 - `visibility`: `Public` (or `Private` — see the V2 Lifecycle section below for the encrypted-file flow)
 - `initial_access`: `[]` for a Public file; for Private, one `AccessEntryV2` per recipient carrying an 80-byte encrypted key bundle ([crates/sum-types/src/rpc_types.rs:122-131](../../crates/sum-types/src/rpc_types.rs#L122-L131)). The transaction variant names this field `initial_access` ([sum-chain `crates/primitives/src/storage_metadata.rs:208`](https://github.com/SUM-INNOVATION/sum-chain/blob/main/crates/primitives/src/storage_metadata.rs#L208)); the executor persists it under `StorageMetadataV2.access_list` ([sum-chain `crates/primitives/src/storage_metadata.rs:609`](https://github.com/SUM-INNOVATION/sum-chain/blob/main/crates/primitives/src/storage_metadata.rs#L609)) — same content, different field name on the input vs. the state.
-- `fee_deposit`: the amount set by `ingest-v2 --fee-deposit` (env `SUM_FEE_DEPOSIT`; this example uses 100 Koppa). It is money locked to pay storage nodes over time, the economic fuel that keeps nodes motivated to store the file. When the fee pool runs out, nodes are no longer rewarded for storing it. **The default is 0:** a file registered without a deposit has no fee pool, so archives earn nothing for it and the chain never challenges it (only Active files with a positive pool are challenged).
+- `fee_deposit`: the amount set by `ingest-v2 --fee-deposit` (env `SUM_FEE_DEPOSIT`; this example uses 100 Koppa). It is money locked to pay storage nodes over time, the economic fuel that keeps nodes motivated to store the file. When the fee pool runs out, nodes are no longer rewarded for storing it. **The default is 0:** a file registered without a deposit has no fee pool, so archives earn nothing for it and the chain never challenges it (only Active files with a positive pool are challenged). When to set a nonzero deposit, and what it does and does not buy: [Fee deposit policy](../client/upload-and-download.md#fee-deposit-policy).
 
 Alice signs this transaction with her Ed25519 private key, broadcasts it via JSON-RPC `send_raw_transaction`, and waits for `Finalized` ([crates/sum-node/src/tx_wait.rs:88-132](../../crates/sum-node/src/tx_wait.rs#L88-L132)).
 
@@ -423,13 +423,13 @@ serves as the load-bearing reference for gate state.
 
 N2's **PorWorker** ([crates/sum-node/src/por_worker.rs:24-36](../../crates/sum-node/src/por_worker.rs#L24-L36); spawned from [crates/sum-node/src/main.rs:651-658](../../crates/sum-node/src/main.rs#L651-L658)) polls the blockchain every few seconds: `storage_getActiveChallenges(my_address)` ([crates/sum-node/src/rpc_client.rs:96-102](../../crates/sum-node/src/rpc_client.rs#L96-L102)). It sees the challenge targeting it for chunk 7 of file `34a749...`.
 
-N2 must now prove it holds chunk 7 without sending the entire 1 MB chunk on-chain (that would be far too expensive — blockchains are for small data, not megabytes). Instead, it constructs a **Merkle proof**: a compact set of sibling hashes that lets the validator mathematically verify that chunk 7 belongs to this file.
+N2 must now answer for chunk 7 without sending the entire 1 MB chunk on-chain (that would be far too expensive — blockchains are for small data, not megabytes). Instead, it constructs a **Merkle proof**: a compact set of sibling hashes that lets the validator mathematically verify that chunk 7's hash belongs to this file. The proof shows knowledge of chunk 7's hash and path, not possession of its bytes; see [What a valid proof shows](proof-of-retrievability.md#what-a-valid-proof-shows).
 
 **What N2 does:**
 
 1. **Read the chunk from disk:** N2 reads the file `<chunk_7_cid>.chunk` from its local store — 1,048,576 bytes ([crates/sum-node/src/por_worker.rs:175-187](../../crates/sum-node/src/por_worker.rs#L175-L187)).
 
-2. **Hash the chunk:** `chunk_hash = blake3(chunk_7_bytes)` -> 32 bytes ([crates/sum-node/src/por_worker.rs:190](../../crates/sum-node/src/por_worker.rs#L190)). This proves "I have data whose hash is this value."
+2. **Hash the chunk:** `chunk_hash = blake3(chunk_7_bytes)` -> 32 bytes ([crates/sum-node/src/por_worker.rs:190](../../crates/sum-node/src/por_worker.rs#L190)). SNIP's responder answers only with a hash computed from bytes it holds; the chain, which never sees the bytes, cannot tell that from a hash obtained any other way.
 
 3. **Load the DataManifest** for file `34a749...` from the manifest index ([crates/sum-node/src/por_worker.rs:168-173](../../crates/sum-node/src/por_worker.rs#L168-L173)). The manifest contains all 10 chunk hashes.
 
@@ -513,7 +513,7 @@ Val 1 receives N2's `SubmitStorageProof` transaction in the mempool and includes
    - The challenge is deleted ([sum-chain `crates/state/src/executor.rs:2307`](https://github.com/SUM-INNOVATION/sum-chain/blob/main/crates/state/src/executor.rs#L2307))
    - N2 receives nothing from the fee pool
 
-This cycle repeats continuously — every 100 blocks, a new random challenge targets a random chunk on a random **active** ArchiveNode (uniform over all active archives; not restricted to the chunk's assigned replicas — see Step 5). Over time, honest nodes that actually store their assigned data accumulate Koppa. Nodes that cheat (claim to store data but don't) get repeatedly slashed until their stake is depleted and they are ejected from the network.
+This cycle repeats continuously — every 100 blocks, a new random challenge targets a random chunk on a random **active** ArchiveNode (uniform over all active archives; not restricted to the chunk's assigned replicas — see Step 5). Over time, nodes that answer their challenges accumulate Koppa, and nodes that miss them get repeatedly slashed until their stake is depleted and they are ejected from the network. A node running SNIP as published misses a challenge on a chunk it has lost; the proof alone does not catch a node whose software answers without the bytes (see [What a valid proof shows](proof-of-retrievability.md#what-a-valid-proof-shows)).
 
 ---
 
