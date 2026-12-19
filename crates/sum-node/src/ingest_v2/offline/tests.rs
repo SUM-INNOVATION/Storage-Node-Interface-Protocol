@@ -20,7 +20,8 @@ use sum_net::{
     l1_address_from_base58,
 };
 use sum_types::rpc_types::{
-    AccessEntryV2, AssignmentCoverageV2, BlockHeightInfo, LifecycleV2, NodeRecordInfo, VisibilityV2,
+    AccessEntryV2, AssignmentCoverageV2, BlockHeightInfo, LifecycleV2, NodeRecordInfo,
+    TransactionInfoV2, VisibilityV2,
 };
 use sumchain_wire::Address;
 
@@ -31,6 +32,7 @@ use crate::push_validator::V2RpcClient;
 use crate::tx_wait::TxStatusSource;
 
 mod private;
+mod recovery;
 
 const CHAIN_ID: u64 = 31337;
 const FEE: u128 = 1_000;
@@ -117,6 +119,8 @@ struct State {
     chunk_bytes: HashMap<u32, Vec<u8>>,
     /// The manifest bytes each archive holds.
     manifest_bytes: HashMap<[u8; 20], Vec<u8>>,
+    /// `get_transaction` answers.
+    txs: HashMap<String, TransactionInfoV2>,
     coverage_reads: usize,
     trap: Option<Trap>,
 }
@@ -217,11 +221,39 @@ impl World {
         self.event_ready.notify_one();
     }
 
-    /// Another transaction from `seed`'s account uses its next nonce.
-    fn use_nonce(&self, seed: [u8; 32]) {
+    /// Another transaction from `seed`'s account uses its next nonce and
+    /// finalizes. Returns its hash, which `get_transaction` knows.
+    fn use_nonce(&self, seed: [u8; 32]) -> String {
         let mut s = self.state();
-        *s.nonces.entry(addr_of(seed)).or_default() += 1;
+        let addr = addr_of(seed);
+        let nonce = s.nonces.get(&addr).copied().unwrap_or(0);
+        s.nonces.insert(addr, nonce + 1);
         s.fees += FEE;
+        s.height += 1;
+        let height = s.height;
+        let hash = hex0x(blake3::hash(&[&addr[..], &nonce.to_be_bytes()[..]].concat()).as_bytes());
+        s.txs.insert(
+            hash.clone(),
+            TransactionInfoV2 {
+                hash: hash.clone(),
+                from: l1_address_base58(&addr),
+                nonce,
+                chain_id: CHAIN_ID,
+                block_height: Some(height),
+            },
+        );
+        // Recorded under a kind only so that the status lookup finds it;
+        // no trap names it.
+        s.statuses.insert(
+            hash.clone(),
+            (
+                JournaledTx::Register,
+                TxStatusV2::Finalized {
+                    block_height: height,
+                },
+            ),
+        );
+        hash
     }
 
     fn set_status(&self, tx_hash: &str, kind: JournaledTx, status: TxStatusV2) {
@@ -336,7 +368,7 @@ impl AttestorRpc for World {
             } => {
                 let key = hex0x(merkle_root.as_bytes());
                 if s.files.contains_key(&key) {
-                    Err("root already registered".into())
+                    Err("RegisterFilePendingV2 validity check failed".into())
                 } else {
                     s.deposits += fee_deposit;
                     let row = StorageFileInfoV2 {
@@ -380,7 +412,7 @@ impl AttestorRpc for World {
                         row.activated_at_height = Some(height);
                         Ok(())
                     }
-                    _ => Err("file cannot be activated".into()),
+                    _ => Err("ActivateFileV2 validity check failed".into()),
                 }
             }
             _ => unreachable!("kind checked above"),
@@ -390,6 +422,16 @@ impl AttestorRpc for World {
             nonce: tx.nonce,
             ok: result.is_ok(),
         });
+        s.txs.insert(
+            hash.clone(),
+            TransactionInfoV2 {
+                hash: hash.clone(),
+                from: l1_address_base58(&sender),
+                nonce: tx.nonce,
+                chain_id: tx.chain_id,
+                block_height: Some(height),
+            },
+        );
         let status = match result {
             Ok(()) => TxStatusV2::Finalized {
                 block_height: height,
@@ -458,6 +500,10 @@ impl V2IngestRpc for World {
 
     async fn v1_root_registered(&self, _root_hex: &str) -> Result<bool> {
         Ok(false)
+    }
+
+    async fn get_transaction_info(&self, tx_hash: &str) -> Result<Option<TransactionInfoV2>> {
+        Ok(self.state().txs.get(tx_hash).cloned())
     }
 }
 
@@ -582,19 +628,46 @@ fn prepare(tmp: &tempfile::TempDir, salt: u8) -> PreparedPublic {
 }
 
 fn recorded(prepared: &PreparedPublic, kind: JournaledTx) -> RecordedTx {
-    recorded_in(prepared.dir(), kind)
+    recorded_in(prepared.dir(), kind, 0)
 }
 
-/// The record of `kind` in the prepared directory `dir`.
-fn recorded_in(dir: &Path, kind: JournaledTx) -> RecordedTx {
-    let path = dir.join(JOURNAL_DIR).join(format!("{}.json", kind.name()));
-    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+/// The record of `kind` and `generation` in the prepared directory `dir`.
+fn recorded_in(dir: &Path, kind: JournaledTx, generation: u32) -> RecordedTx {
+    let name = match generation {
+        0 => format!("{}.json", kind.name()),
+        g => format!("{}.{g}.json", kind.name()),
+    };
+    serde_json::from_slice(&fs::read(dir.join(JOURNAL_DIR).join(name)).unwrap()).unwrap()
+}
+
+/// The names of the files in `dir`'s journal, sorted.
+fn journal_files(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir.join(JOURNAL_DIR))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| !n.starts_with(".record-"))
+        .collect();
+    names.sort();
+    names
 }
 
 /// The file is Active and replicated, the account paid for exactly one
 /// registration and one activation (plus `other_txs` transactions of its
 /// own), and the deposit was taken once.
 fn assert_published_once(world: &World, root: &[u8; 32], label: &str, other_txs: u64) {
+    assert_published_once_paying(world, root, label, other_txs, 0);
+}
+
+/// [`assert_published_once`], with `extra_fee` paid on top of the fees of
+/// the transactions counted (a same-nonce replacement pays one more base
+/// unit than the transaction it replaces).
+fn assert_published_once_paying(
+    world: &World,
+    root: &[u8; 32],
+    label: &str,
+    other_txs: u64,
+    extra_fee: u128,
+) {
     let s = world.state();
     let row = s
         .files
@@ -609,7 +682,11 @@ fn assert_published_once(world: &World, root: &[u8; 32], label: &str, other_txs:
     assert_eq!(ok(JournaledTx::Register), 1, "{label}: {:?}", s.executed);
     assert_eq!(ok(JournaledTx::Activate), 1, "{label}: {:?}", s.executed);
     assert_eq!(s.executed.len(), 2, "{label}: executed {:?}", s.executed);
-    assert_eq!(s.fees, (2 + u128::from(other_txs)) * FEE, "{label}: fees");
+    assert_eq!(
+        s.fees,
+        (2 + u128::from(other_txs)) * FEE + extra_fee,
+        "{label}: fees"
+    );
     assert_eq!(s.deposits, DEPOSIT, "{label}: deposits");
     assert_eq!(
         s.nonces.get(&addr_of(OWNER_SEED)).copied(),
@@ -850,12 +927,14 @@ fn a_second_record_of_one_kind_is_refused() {
         tx_hash: "0x01".into(),
         tx_hex: "00".into(),
     };
-    journal.record(JournaledTx::Register, &rec).unwrap();
+    journal.record(JournaledTx::Register, 0, &rec).unwrap();
     let other = RecordedTx {
         nonce: 1,
         ..rec.clone()
     };
-    let err = journal.record(JournaledTx::Register, &other).unwrap_err();
+    let err = journal
+        .record(JournaledTx::Register, 0, &other)
+        .unwrap_err();
     assert!(
         format!("{err:#}").contains("recorded a RegisterFilePendingV2 first"),
         "{err:#}"
@@ -1071,7 +1150,7 @@ async fn a_failed_recorded_registration_is_not_signed_again() {
 }
 
 #[tokio::test]
-async fn a_dropped_recorded_registration_is_signed_again_with_the_current_nonce() {
+async fn a_dropped_recorded_registration_is_signed_again_at_the_same_nonce() {
     let world = World::new();
     let tmp = tempfile::tempdir().unwrap();
     let prepared = prepare(&tmp, 1);
@@ -1082,7 +1161,6 @@ async fn a_dropped_recorded_registration_is_signed_again_with_the_current_nonce(
     ));
     let dropped = recorded(&prepared, JournaledTx::Register);
     assert_eq!(dropped.nonce, 0);
-    world.use_nonce(OWNER_SEED);
     world.set_status(&dropped.tx_hash, JournaledTx::Register, TxStatusV2::Dropped);
 
     let outcome = publish_done(&world, OWNER_SEED, prepared.dir()).await;
@@ -1090,24 +1168,94 @@ async fn a_dropped_recorded_registration_is_signed_again_with_the_current_nonce(
         matches!(outcome, IngestOutcome::Activated { .. }),
         "{outcome:?}"
     );
-    assert_published_once(&world, &prepared.merkle_root(), "dropped", 1);
-    let register = world
-        .state()
-        .executed
-        .iter()
-        .find(|e| e.kind == JournaledTx::Register)
-        .cloned()
-        .unwrap();
-    assert_eq!(register.nonce, 1);
-    assert_eq!(recorded(&prepared, JournaledTx::Register).nonce, 1);
-    let set_aside = fs::read_dir(prepared.dir().join(JOURNAL_DIR))
+    // The one replacement takes the dropped transaction's nonce, with one
+    // more base unit of fee so that it is not the same bytes.
+    assert_published_once_paying(&world, &prepared.merkle_root(), "dropped", 0, 1);
+    // The record stays; an audited set-aside pins the one replacement to
+    // the dropped transaction's nonce.
+    assert_eq!(
+        journal_files(prepared.dir()),
+        [
+            "activate.json",
+            "register.1.json",
+            "register.json",
+            "register.set-aside-0.json"
+        ]
+    );
+    assert_eq!(recorded(&prepared, JournaledTx::Register), dropped);
+    let replacement = recorded_in(prepared.dir(), JournaledTx::Register, 1);
+    assert_eq!(replacement.nonce, 0);
+    assert_ne!(replacement.tx_hash, dropped.tx_hash);
+    let journal = PublishJournal::open(prepared.dir(), prepared.merkle_root()).unwrap();
+    let set_aside = journal
+        .set_aside_of(JournaledTx::Register, 0)
         .unwrap()
-        .filter(|e| {
-            let name = e.as_ref().unwrap().file_name().into_string().unwrap();
-            name.starts_with("register.dropped-")
-        })
-        .count();
-    assert_eq!(set_aside, 1);
+        .unwrap();
+    assert_eq!(set_aside.rule, "dropped_same_nonce");
+    assert_eq!(set_aside.replacement_nonce, Some(0));
+    assert_eq!(set_aside.tx_hash, dropped.tx_hash);
+}
+
+#[tokio::test]
+async fn a_dropped_recorded_registration_whose_nonce_moved_is_not_signed_again() {
+    let world = World::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let prepared = prepare(&tmp, 1);
+    let trap = Trap::BeforeAccept(JournaledTx::Register);
+    assert!(matches!(
+        publish(&world, OWNER_SEED, prepared.dir(), Some(trap)).await,
+        Run::Killed
+    ));
+    let dropped = recorded(&prepared, JournaledTx::Register);
+    let witness = world.use_nonce(OWNER_SEED);
+    world.set_status(&dropped.tx_hash, JournaledTx::Register, TxStatusV2::Dropped);
+    let sends = world.state().sends.len();
+
+    let outcome = publish_done(&world, OWNER_SEED, prepared.dir()).await;
+    assert_eq!(
+        outcome.registration_tx(),
+        Some(RegistrationTx::Unconfirmed),
+        "{outcome:?}"
+    );
+    let IngestOutcome::Failed { source, .. } = &outcome else {
+        unreachable!()
+    };
+    assert!(format!("{source:#}").contains("--witness"), "{source:#}");
+    assert_eq!(world.state().sends.len(), sends, "nothing was sent");
+    assert_eq!(journal_files(prepared.dir()), ["register.json"]);
+
+    // With the transaction that used the nonce as evidence, the record is
+    // set aside, and the next publication signs at the current nonce.
+    let report = world
+        .pipeline(OWNER_SEED)
+        .recover_prepared(
+            prepared.dir(),
+            JournaledTx::Register,
+            Some(witness.as_str()),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            report.verdict,
+            RecoveryVerdict::SetAside {
+                rule: SetAsideRule::Witness,
+                replacement_nonce: None,
+                ..
+            }
+        ),
+        "{report:?}"
+    );
+    let outcome = publish_done(&world, OWNER_SEED, prepared.dir()).await;
+    assert!(
+        matches!(outcome, IngestOutcome::Activated { .. }),
+        "{outcome:?}"
+    );
+    assert_published_once(&world, &prepared.merkle_root(), "dropped, moved", 1);
+    assert_eq!(
+        recorded_in(prepared.dir(), JournaledTx::Register, 1).nonce,
+        1
+    );
 }
 
 #[tokio::test]

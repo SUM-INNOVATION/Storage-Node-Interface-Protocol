@@ -409,7 +409,7 @@ async fn a_private_publication_registers_the_bundles_and_decrypts() {
     assert_eq!(manifest.total_size_bytes, FILE_LEN as u64);
     assert_eq!(
         *register_tx_hash,
-        recorded_in(prepared.dir(), JournaledTx::Register).tx_hash
+        recorded_in(prepared.dir(), JournaledTx::Register, 0).tx_hash
     );
     assert_published_once(&world, merkle_root, "private", 0);
 

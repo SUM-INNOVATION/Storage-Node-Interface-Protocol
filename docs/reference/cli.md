@@ -219,7 +219,30 @@ charged twice and nothing is registered twice.
 | `0` | The file is `Active` (activated now, or already `Active`; then nothing is sent) | `merkle_root:`, `lifecycle: Active` |
 | `3` | Still `Pending`: run `publish` again | `merkle_root:`, `lifecycle: Pending` |
 | `4` | `Abandoned` on chain | `merkle_root:`, `lifecycle: Abandoned` |
-| `1` | An error, including a recorded transaction that failed or is not yet confirmed: run `publish` again | `merkle_root:` when known; the error on stderr |
+| `1` | An error, including a recorded transaction that failed or is not yet confirmed: run `publish` again, or `publish-recover` | `merkle_root:` when known; the error on stderr |
+
+### sum-node publish-recover
+
+Audited recovery of a stuck `publish` journal record: a recorded
+registration or activation that failed, or that the chain does not
+know. It reads the chain only. On evidence that the recorded
+transaction cannot execute later, it writes a set-aside record
+(append-only; the record itself is kept) that lets the next `publish`
+sign exactly one new transaction. A finalized record is adopted, not
+replaced. A lookup that does not find the transaction is never enough.
+The rules are in [`docs/client/offline.md`](../client/offline.md).
+
+| Flag | Default | Purpose |
+|---|---|---|
+| `<dir>` | — | (positional) The prepared directory. |
+| `--kind` | — | `register` or `activate`. |
+| `--witness` | — | Hash of a finalized, successful transaction of this account at the recorded nonce or above, other than the recorded one: the evidence that the recorded nonce is used. |
+
+stdout: `kind:`, `generation:`, `recorded_tx:`, `recorded_nonce:`,
+`status:`, then `verdict:` (`set_aside`, `adopted`, `pin_lifted` or
+`refused`) with `rule:`, `replacement_nonce:` and `record:`, or
+`block_height:`, or `reason:`. Exit `0` set aside, adopted or pin
+lifted; `3` refused (nothing written); `1` an error (nothing written).
 
 ### sum-node repush
 

@@ -1,8 +1,8 @@
-//! `sum-node prepare-offline` and `publish` at the process boundary,
-//! without a chain (SNIP #57): preparation of both visibilities, a
-//! preparation killed at a random point, and the errors before any
-//! outcome. Publication against a chain is tested in process in
-//! `ingest_v2::offline`'s tests.
+//! `sum-node prepare-offline`, `publish` and `publish-recover` at the
+//! process boundary, without a chain (SNIP #57): preparation of both
+//! visibilities, a preparation killed at a random point, and the errors
+//! before any outcome. Publication and recovery against a chain are tested
+//! in process in `ingest_v2::offline`'s tests.
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -289,7 +289,7 @@ fn a_killed_preparation_leaves_no_partial_directory() {
 }
 
 #[test]
-fn publish_fails_before_any_outcome_without_a_key() {
+fn publish_and_publish_recover_fail_before_any_outcome_without_their_inputs() {
     let tmp = tempfile::tempdir().unwrap();
     let missing = tmp.path().join("missing");
 
@@ -297,4 +297,24 @@ fn publish_fails_before_any_outcome_without_a_key() {
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert!(String::from_utf8_lossy(&out.stderr).contains("--key-file"));
     assert!(line(&out, "lifecycle:").is_none());
+
+    let out = sum_node(&[
+        "publish-recover",
+        missing.to_str().unwrap(),
+        "--kind",
+        "settle",
+    ]);
+    assert_eq!(out.status.code(), Some(2), "a usage error: {out:?}");
+
+    let key = key_file(tmp.path(), OWNER_SEED);
+    let out = sum_node(&[
+        "--key-file",
+        key.to_str().unwrap(),
+        "publish-recover",
+        missing.to_str().unwrap(),
+        "--kind",
+        "register",
+    ]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(line(&out, "verdict:").is_none());
 }

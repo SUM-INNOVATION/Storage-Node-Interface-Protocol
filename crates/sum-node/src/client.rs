@@ -24,8 +24,10 @@
 //!   [`IngestPipeline::publish_prepared`] publishes either directory later,
 //!   signing each transaction then. It is restart-safe: after any
 //!   interruption, the same call resumes from the chain's state and the
-//!   directory's journal, without sending a transaction twice. The guide
-//!   is `docs/client/offline.md`.
+//!   directory's journal, without sending a transaction twice.
+//!   [`IngestPipeline::recover_prepared`] is the audited way past a
+//!   recorded transaction that failed or that the chain does not know. The
+//!   guide is `docs/client/offline.md`.
 //!
 //! Byte-slice ingest and byte download are staged through a temporary file,
 //! because the pipeline memory-maps its input and the download orchestrators
@@ -95,8 +97,8 @@ use crate::runtime_params::RuntimeChainParams;
 pub use crate::download::DownloadResult;
 pub use crate::download_route::DownloadPath;
 pub use crate::ingest_v2::offline::{
-    PREPARED_FORMAT, PREPARED_PRIVATE_FORMAT, PREPARED_VERSION, Prepared, PreparedPrivate,
-    PreparedPublic,
+    JournaledTx, PREPARED_FORMAT, PREPARED_PRIVATE_FORMAT, PREPARED_VERSION, Prepared,
+    PreparedPrivate, PreparedPublic, RecoveryReport, RecoveryVerdict, SetAsideRule,
 };
 pub use crate::ingest_v2::{
     IngestExitStatus, IngestOutcome, IngestParams, IngestParamsDefaults, IngestPipeline,

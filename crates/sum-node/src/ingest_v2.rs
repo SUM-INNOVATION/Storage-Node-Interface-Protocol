@@ -852,6 +852,20 @@ pub trait V2IngestRpc: AttestorRpc + V2RpcClient + Send + Sync {
     async fn v1_root_registered(&self, _merkle_root_hex: &str) -> Result<bool> {
         anyhow::bail!("this RPC client has no V1 file lookup (storage_getAccessList)")
     }
+
+    /// `get_transaction`: the transaction with this hash from the chain's
+    /// store or the node's mempool; `Ok(None)` if the node has neither.
+    ///
+    /// Read only by the journal recovery
+    /// ([`IngestPipeline::recover_prepared`]), to check a witness
+    /// transaction. The provided default fails, so an implementation that
+    /// does not supply it gets a refusal from that call, never a witness.
+    async fn get_transaction_info(
+        &self,
+        _tx_hash: &str,
+    ) -> Result<Option<sum_types::rpc_types::TransactionInfoV2>> {
+        anyhow::bail!("this RPC client has no transaction lookup (get_transaction)")
+    }
 }
 
 /// Outbound V2 network operations the pipeline needs. Production impl
@@ -910,6 +924,13 @@ impl V2IngestRpc for crate::rpc_client::L1RpcClient {
     async fn v1_root_registered(&self, merkle_root_hex: &str) -> Result<bool> {
         let row = crate::rpc_client::L1RpcClient::get_access_list(self, merkle_root_hex).await?;
         Ok(row.is_some())
+    }
+
+    async fn get_transaction_info(
+        &self,
+        tx_hash: &str,
+    ) -> Result<Option<sum_types::rpc_types::TransactionInfoV2>> {
+        crate::rpc_client::L1RpcClient::get_transaction(self, tx_hash).await
     }
 }
 
@@ -2184,12 +2205,12 @@ where
         journal: Option<&PublishJournal>,
     ) -> Result<(String, u64)> {
         if let Some(journal) = journal {
-            let build = |nonce: u64| {
+            let build = |nonce: u64, fee: u128| {
                 build_register_file_pending_v2_tx(
                     &self.signing_key_seed,
                     self.params.chain_id,
                     nonce,
-                    self.params.fee_per_tx,
+                    fee,
                     manifest.merkle_root,
                     manifest.total_size_bytes,
                     stored_size_bytes,
@@ -2755,12 +2776,12 @@ where
         journal: Option<&PublishJournal>,
     ) -> Result<(String, u64)> {
         if let Some(journal) = journal {
-            let build = |nonce: u64| {
+            let build = |nonce: u64, fee: u128| {
                 build_activate_file_v2_tx(
                     &self.signing_key_seed,
                     self.params.chain_id,
                     nonce,
-                    self.params.fee_per_tx,
+                    fee,
                     *merkle_root,
                 )
             };

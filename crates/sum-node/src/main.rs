@@ -379,7 +379,8 @@ enum Command {
     /// Exit status: 0 Active (`lifecycle: Active`); 3 still Pending
     /// (`lifecycle: Pending`): run `publish` again; 4 Abandoned on chain; 1
     /// any error (nothing registered by this run, or a recorded transaction
-    /// that failed or is unconfirmed: run `publish` again).
+    /// that failed or is unconfirmed: run `publish` again, or
+    /// `publish-recover`).
     Publish {
         /// The prepared directory.
         dir: PathBuf,
@@ -396,6 +397,34 @@ enum Command {
         /// as for `ingest-v2`. Default `0`.
         #[arg(long, env = "SUM_FEE_DEPOSIT", default_value = "0")]
         fee_deposit: u64,
+    },
+
+    /// Audited recovery of a `publish` journal record that is stuck: a
+    /// recorded registration or activation that failed, or that the chain
+    /// does not know. Reads the chain and, only on evidence that the
+    /// recorded transaction cannot execute later, writes a set-aside record
+    /// (append-only; the record itself is kept) that lets the next
+    /// `publish` sign exactly one new transaction. A finalized record is
+    /// adopted, not replaced. A lookup that does not find the transaction
+    /// is never enough: for a transaction the chain does not know, pass
+    /// `--witness` with the hash of the finalized transaction of this
+    /// account that used its nonce. Sends nothing.
+    ///
+    /// Prints `kind:`, `generation:`, `recorded_tx:`, `recorded_nonce:`,
+    /// `status:`, `verdict:` (`set_aside`, `adopted`, `pin_lifted` or
+    /// `refused`) and the rule, the replacement nonce, the record written
+    /// or the reason. Exit status: 0 set aside, adopted or pin lifted; 3
+    /// refused; 1 any error (nothing written).
+    PublishRecover {
+        /// The prepared directory.
+        dir: PathBuf,
+        /// Which record: `register` or `activate`.
+        #[arg(long, value_parser = ["register", "activate"])]
+        kind: String,
+        /// Hash of a finalized, successful transaction of this account at
+        /// the recorded nonce or above, other than the recorded one.
+        #[arg(long)]
+        witness: Option<String>,
     },
 
     /// Re-push every chunk of a registered V2 file (`Pending` or `Active`)
@@ -818,6 +847,29 @@ async fn main() -> Result<()> {
             )
             .await?;
             if code != sum_node::ingest_v2::resume_exit::ACTIVE {
+                use std::io::Write;
+                let _ = std::io::stdout().flush();
+                std::process::exit(code);
+            }
+            Ok(())
+        }
+        Command::PublishRecover { dir, kind, witness } => {
+            let seed = seed.ok_or_else(|| {
+                anyhow::anyhow!("publish-recover requires --key-file (the publishing account)")
+            })?;
+            let code = run_publish_recover(
+                &keypair,
+                seed,
+                cli.rpc_url.clone(),
+                cli.chain_id,
+                cli.attest_fee,
+                cli.profile,
+                dir,
+                kind,
+                witness,
+            )
+            .await?;
+            if code != sum_node::ingest_v2::offline::recover_exit::DONE {
                 use std::io::Write;
                 let _ = std::io::stdout().flush();
                 std::process::exit(code);
@@ -2103,6 +2155,89 @@ async fn run_publish_prepared(
     }
     net.shutdown().await?;
     Ok(outcome.resume_exit_code())
+}
+
+/// `publish-recover`: audited recovery of a stuck journal record
+/// (`IngestPipeline::recover_prepared`). Chain reads only.
+#[allow(clippy::too_many_arguments)]
+async fn run_publish_recover(
+    keypair: &Keypair,
+    seed: [u8; 32],
+    rpc_url: String,
+    chain_id_arg: u64,
+    fee_per_tx: u128,
+    profile: NodeProfile,
+    dir: PathBuf,
+    kind: String,
+    witness: Option<String>,
+) -> Result<i32> {
+    use sum_node::ingest_v2::offline::{JournaledTx, RecoveryVerdict, recover_exit};
+
+    let kind = JournaledTx::from_name(&kind)
+        .ok_or_else(|| anyhow::anyhow!("--kind {kind:?}: expected register or activate"))?;
+    let l1_addr = identity::l1_address_from_keypair(keypair);
+    let rpc = Arc::new(L1RpcClient::new(rpc_url));
+    let params = build_v2_ingest_params(
+        &rpc,
+        profile,
+        chain_id_arg,
+        fee_per_tx,
+        sum_node::ingest_v2::IngestParamsDefaults::default(),
+    )
+    .await?;
+    // Chain reads only: no swarm.
+    let pipeline = sum_node::ingest_v2::IngestPipeline::new(
+        rpc,
+        Arc::new(sum_node::ingest_v2::NoopNet),
+        Arc::new(sum_node::ingest_v2::MapPeerResolver::new()),
+        seed,
+        l1_addr,
+        params,
+    );
+    let report = pipeline
+        .recover_prepared(&dir, kind, witness.as_deref())
+        .await?;
+    println!("kind: {}", report.kind.name());
+    println!("generation: {}", report.generation);
+    println!("recorded_tx: {}", report.tx_hash);
+    println!("recorded_nonce: {}", report.nonce);
+    println!(
+        "status: {}",
+        serde_json::to_string(&report.status).unwrap_or_default()
+    );
+    let code = match &report.verdict {
+        RecoveryVerdict::Adopted { block_height } => {
+            println!("verdict: adopted");
+            println!("block_height: {block_height}");
+            recover_exit::DONE
+        }
+        RecoveryVerdict::SetAside {
+            rule,
+            replacement_nonce,
+            record,
+        } => {
+            println!("verdict: set_aside");
+            println!("rule: {}", rule.name());
+            match replacement_nonce {
+                Some(n) => println!("replacement_nonce: {n}"),
+                None => println!("replacement_nonce: current"),
+            }
+            println!("record: {}", record.display());
+            recover_exit::DONE
+        }
+        RecoveryVerdict::PinLifted { record } => {
+            println!("verdict: pin_lifted");
+            println!("replacement_nonce: current");
+            println!("record: {}", record.display());
+            recover_exit::DONE
+        }
+        RecoveryVerdict::Refused { reason } => {
+            println!("verdict: refused");
+            println!("reason: {reason}");
+            recover_exit::REFUSED
+        }
+    };
+    Ok(code)
 }
 
 /// `repush` (see `IngestPipeline::repush`): push every chunk of a registered
