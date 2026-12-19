@@ -106,8 +106,14 @@ calls that same lane and packages its binaries as
 `scripts/install.sh` picks the tarball from `uname -m` (`aarch64` or
 `arm64` → `linux-aarch64`). The binaries need no libc on the host.
 The draft's assets are checked on a GitHub-hosted arm64 runner before
-publication; a run on the target aarch64 hardware is a separate
-acceptance step (#58). The first release with the aarch64 tarball is
+publication. After publication, the `arm64-systemd` job of
+[`release-install-smoke.yml`](../../.github/workflows/release-install-smoke.yml)
+is the native arm64 acceptance (#58) on a GitHub-hosted `ubuntu-24.04-arm`
+runner. It installs the published release, checks `file` and
+`--version`, runs the read-only smoke, and runs `sum-node` as a systemd
+service, then stops it cleanly. That runner is a hosted VM, not robot
+hardware. Physical robot deployment testing is recorded separately and
+does not block the release. The first release with the aarch64 tarball is
 [`v0.4.0-rc6`](https://github.com/SUM-INNOVATION/Storage-Node-Interface-Protocol/releases/tag/v0.4.0-rc6), a pre-release whose draft assets
 were verified on `ubuntu-22.04`, `ubuntu-24.04` and `ubuntu-24.04-arm`.
 
