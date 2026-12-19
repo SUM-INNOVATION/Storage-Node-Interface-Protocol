@@ -1,8 +1,9 @@
 //! `sum-node prepare-offline`, `publish` and `publish-recover` at the
 //! process boundary, without a chain (SNIP #57): preparation of both
 //! visibilities, a preparation killed at a random point, and the errors
-//! before any outcome. Publication and recovery against a chain are tested
-//! in process in `ingest_v2::offline`'s tests.
+//! before any outcome. Publication and recovery against a chain are in the
+//! local-mirror suite (`e2e_mirror.rs`, `offline_publication`), and in
+//! process in `ingest_v2::offline`'s tests.
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
