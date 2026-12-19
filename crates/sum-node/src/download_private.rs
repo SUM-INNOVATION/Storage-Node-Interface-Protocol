@@ -40,7 +40,7 @@ use sum_crypto::{
     RECIPIENT_BUNDLE_SIZE, decrypt_chunk, decrypt_manifest, unwrap_for_self,
     x25519_keypair_from_ed25519_seed,
 };
-use sum_net::{Keypair, PeerId, ShardResponseV2, SumNet, SumNetEvent};
+use sum_net::{Keypair, OutboundOrigin, PeerId, ShardResponseV2, SumNet, SumNetEvent};
 use sum_store::manifest::deserialize_manifest_cbor;
 use sum_store::merkle::MerkleTree;
 use sum_types::rpc_types::{AccessEntryV2, StorageFileInfoV2};
@@ -1278,6 +1278,48 @@ async fn fetch_all_ciphertext_chunks_v2(
                 )
                 .await?;
             }
+            Some(SumNetEvent::ShardRequestFailed {
+                peer_id,
+                error,
+                origin,
+            }) => {
+                // The request never got an answer (for example its
+                // connection closed). Without this the chunk stayed
+                // in flight to that archive until the download's
+                // deadline; it now moves to its next assigned archive,
+                // as after a peer error.
+                let Some(failed) =
+                    settle_failed_chunk_request(&mut state, &cid_to_idx, peer_id, &origin)
+                else {
+                    continue;
+                };
+                warn!(
+                    chunk_index = failed.chunk_index,
+                    peer = %peer_id,
+                    archive = %hex::encode(failed.archive_addr),
+                    %error,
+                    "Private chunk fetch: request failed before a response, trying next assigned archive"
+                );
+                if failed.exhausted {
+                    return Err((
+                        failed.chunk_index,
+                        anyhow::anyhow!(
+                            "all {} V2-assigned archives for chunk {} failed",
+                            failed.assigned,
+                            failed.chunk_index
+                        ),
+                    ));
+                }
+                try_dispatch_pending(
+                    net,
+                    peer_addresses,
+                    manifest,
+                    &mut state,
+                    max_concurrent,
+                    skip_unresolved,
+                )
+                .await?;
+            }
             None => {
                 let next_missing = manifest
                     .chunks
@@ -1312,6 +1354,51 @@ struct ChunkFetchState {
     in_flight_to: Option<(PeerId, [u8; 20])>,
     /// Validated ciphertext bytes once received.
     received: Option<Vec<u8>>,
+}
+
+/// A chunk request that failed before any response, as
+/// [`settle_failed_chunk_request`] found it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FailedChunkRequest {
+    chunk_index: u32,
+    /// The archive the request was for.
+    archive_addr: [u8; 20],
+    /// How many archives the chunk is assigned to.
+    assigned: usize,
+    /// Every assigned archive has now been asked.
+    exhausted: bool,
+}
+
+/// Settle a request that failed on the wire (`ShardRequestFailed`). If
+/// `origin` names a chunk of this manifest whose request is in flight to
+/// `peer_id`, the request is cleared, so that [`select_chunks_to_dispatch`]
+/// asks the chunk's next assigned archive, as after a peer error. Anything
+/// else (another file's chunk, a chunk not in flight to that peer, one
+/// already received, a manifest request) changes nothing: `None`.
+fn settle_failed_chunk_request(
+    state: &mut HashMap<u32, ChunkFetchState>,
+    cid_to_idx: &HashMap<String, u32>,
+    peer_id: PeerId,
+    origin: &OutboundOrigin,
+) -> Option<FailedChunkRequest> {
+    let chunk_index = origin
+        .requested_cid()
+        .and_then(|cid| cid_to_idx.get(cid).copied())?;
+    let s = state.get_mut(&chunk_index)?;
+    if s.received.is_some() {
+        return None;
+    }
+    let (asked_peer, archive_addr) = s.in_flight_to?;
+    if asked_peer != peer_id {
+        return None;
+    }
+    s.in_flight_to = None;
+    Some(FailedChunkRequest {
+        chunk_index,
+        archive_addr,
+        assigned: s.assigned.len(),
+        exhausted: s.next_attempt_idx >= s.assigned.len(),
+    })
 }
 
 /// One scheduled dispatch produced by `select_chunks_to_dispatch`.
@@ -2257,6 +2344,133 @@ mod tests {
             select_chunks_to_dispatch(&state, &manifest.chunks, &addr_to_peer, 4, false);
         assert_eq!(dispatches.len(), 1);
         assert_eq!(dispatches[0].chunk_index, 1, "only chunk 1 dispatchable");
+    }
+
+    fn cid_index(manifest: &DataManifest) -> HashMap<String, u32> {
+        manifest
+            .chunks
+            .iter()
+            .map(|c| (c.cid.clone(), c.chunk_index))
+            .collect()
+    }
+
+    fn pull(peer: PeerId, cid: &str) -> OutboundOrigin {
+        OutboundOrigin::new(
+            peer,
+            sum_net::OutboundRequestKind::V2Pull {
+                cid: cid.to_string(),
+            },
+        )
+    }
+
+    /// A chunk request that fails before any response (its connection
+    /// closed) moves the chunk to its next assigned archive; chunks in
+    /// flight elsewhere are not disturbed. Before, the chunk stayed in
+    /// flight to the first archive until the download's deadline.
+    #[test]
+    fn a_failed_chunk_request_is_retried_on_the_next_assigned_archive() {
+        let manifest = synth_manifest(3);
+        let archives = vec![[0xA1u8; 20], [0xA2u8; 20], [0xA3u8; 20]];
+        let (mut state, addr_to_peer) = synth_state(3, &archives);
+        let first = addr_to_peer[&[0xA1u8; 20]];
+        for i in 0..2 {
+            let s = state.get_mut(&i).unwrap();
+            s.in_flight_to = Some((first, [0xA1u8; 20]));
+            s.next_attempt_idx = 1;
+        }
+        state.get_mut(&2).unwrap().received = Some(vec![1]);
+
+        let failed = settle_failed_chunk_request(
+            &mut state,
+            &cid_index(&manifest),
+            first,
+            &pull(first, "bafk_concurrency_0"),
+        );
+        assert_eq!(
+            failed,
+            Some(FailedChunkRequest {
+                chunk_index: 0,
+                archive_addr: [0xA1u8; 20],
+                assigned: 3,
+                exhausted: false,
+            })
+        );
+        assert_eq!(state[&0].in_flight_to, None);
+        assert_eq!(state[&1].in_flight_to, Some((first, [0xA1u8; 20])));
+
+        let dispatches =
+            select_chunks_to_dispatch(&state, &manifest.chunks, &addr_to_peer, 4, false);
+        assert_eq!(dispatches.len(), 1);
+        assert_eq!(dispatches[0].chunk_index, 0);
+        assert_eq!(dispatches[0].archive_addr, [0xA2u8; 20]);
+    }
+
+    /// The failure of the request to the last assigned archive exhausts
+    /// the chunk.
+    #[test]
+    fn a_failed_request_to_the_last_assigned_archive_exhausts_the_chunk() {
+        let manifest = synth_manifest(1);
+        let archives = vec![[0xA1u8; 20]];
+        let (mut state, addr_to_peer) = synth_state(1, &archives);
+        let peer = addr_to_peer[&[0xA1u8; 20]];
+        let s = state.get_mut(&0).unwrap();
+        s.in_flight_to = Some((peer, [0xA1u8; 20]));
+        s.next_attempt_idx = 1;
+        let failed = settle_failed_chunk_request(
+            &mut state,
+            &cid_index(&manifest),
+            peer,
+            &pull(peer, "bafk_concurrency_0"),
+        )
+        .unwrap();
+        assert!(failed.exhausted);
+        assert_eq!(failed.assigned, 1);
+    }
+
+    /// A failure that is not the in-flight request of one of this
+    /// manifest's chunks changes nothing.
+    #[test]
+    fn a_failed_request_that_is_not_an_in_flight_chunk_changes_nothing() {
+        let manifest = synth_manifest(3);
+        let archives = vec![[0xA1u8; 20], [0xA2u8; 20]];
+        let (mut state, addr_to_peer) = synth_state(3, &archives);
+        let first = addr_to_peer[&[0xA1u8; 20]];
+        let second = addr_to_peer[&[0xA2u8; 20]];
+        state.get_mut(&0).unwrap().in_flight_to = Some((first, [0xA1u8; 20]));
+        state.get_mut(&0).unwrap().next_attempt_idx = 1;
+        state.get_mut(&1).unwrap().received = Some(vec![1]);
+        let cids = cid_index(&manifest);
+
+        let cases = [
+            // Another peer than the one asked.
+            (second, pull(second, "bafk_concurrency_0")),
+            // Another file's chunk.
+            (first, pull(first, "bafk_other_file")),
+            // A chunk already received.
+            (first, pull(first, "bafk_concurrency_1")),
+            // A chunk not in flight.
+            (first, pull(first, "bafk_concurrency_2")),
+            // A manifest request.
+            (
+                first,
+                OutboundOrigin::new(
+                    first,
+                    sum_net::OutboundRequestKind::V2ManifestPull {
+                        merkle_root: [0; 32],
+                    },
+                ),
+            ),
+        ];
+        for (peer, origin) in cases {
+            assert_eq!(
+                settle_failed_chunk_request(&mut state, &cids, peer, &origin),
+                None,
+                "{origin:?}"
+            );
+            assert_eq!(state[&0].in_flight_to, Some((first, [0xA1u8; 20])));
+            assert_eq!(state[&1].received, Some(vec![1]));
+            assert_eq!(state[&2].in_flight_to, None);
+        }
     }
 
     /// `max_concurrent = 0` is clamped to 1 — pin this so a misconfigured
