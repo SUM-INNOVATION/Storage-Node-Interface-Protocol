@@ -46,6 +46,7 @@
 #   SNIP_RPC_URL                read-only smoke endpoint (default
 #                               https://rpc.sumchain.io)
 #   SNIP_EXPECT_CHAIN_ID (1)  SNIP_EXPECT_R (3)  SNIP_EXPECT_V2_FROM (5200000)
+#   SNIP_EXPECT_BLOCK_TIME_MS (3000)  SNIP_EXPECT_FINALITY_DEPTH (6)
 #   GH_TOKEN                    read-only token for the release API (gh api)
 #
 # Prints a report on stdout (also appended to $GITHUB_STEP_SUMMARY when
@@ -64,6 +65,8 @@ EXPECT_SHA="${SNIP_EXPECT_AARCH64_SHA256:-}"
 EXPECT_CHAIN_ID="${SNIP_EXPECT_CHAIN_ID:-1}"
 EXPECT_R="${SNIP_EXPECT_R:-3}"
 EXPECT_V2_FROM="${SNIP_EXPECT_V2_FROM:-5200000}"
+EXPECT_BLOCK_TIME_MS="${SNIP_EXPECT_BLOCK_TIME_MS:-3000}"
+EXPECT_FINALITY_DEPTH="${SNIP_EXPECT_FINALITY_DEPTH:-6}"
 export LC_ALL=C
 
 usage() {
@@ -260,7 +263,7 @@ step3() {
     evidence "e2e-helper smoke --rpc-url $RPC_URL --require-v2 (exit $rc)" "$(cat "$log")"
     local line
     for line in "smoke target: $RPC_URL" \
-        "[1/2] chain_getChainParams $dots OK (chain_id=$EXPECT_CHAIN_ID, R=$EXPECT_R, v2_enabled_from_height=Some($EXPECT_V2_FROM))" \
+        "[1/2] chain_getChainParams $dots OK (chain_id=$EXPECT_CHAIN_ID, R=$EXPECT_R, v2_enabled_from_height=Some($EXPECT_V2_FROM), block_time_ms=$EXPECT_BLOCK_TIME_MS, finality_depth=$EXPECT_FINALITY_DEPTH)" \
         "V2 state: ENABLED_FROM_HEIGHT (v2_enabled_from_height=Some($EXPECT_V2_FROM) → enabled at height $EXPECT_V2_FROM)" \
         "smoke: ok"; do
         grep -Fxq -- "$line" "$log" || missing="${missing}missing line: $line"$'\n'

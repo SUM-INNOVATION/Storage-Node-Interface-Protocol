@@ -29,6 +29,7 @@
 #
 # Expected chain values default to mainnet; override them for another chain:
 #   SNIP_EXPECT_CHAIN_ID (1)  SNIP_EXPECT_R (3)  SNIP_EXPECT_V2_FROM (5200000)
+#   SNIP_EXPECT_BLOCK_TIME_MS (3000)  SNIP_EXPECT_FINALITY_DEPTH (6)
 # Optional report fields: SNIP_PLATFORM_LABEL, SNIP_CELL_NOTE.
 #
 # SNIP_STAND_IN_FOR=<platform> marks a stand-in run, e.g. the documented
@@ -55,6 +56,8 @@ RPC_URL="${SNIP_RPC_URL:-https://rpc.sumchain.io}"
 EXPECT_CHAIN_ID="${SNIP_EXPECT_CHAIN_ID:-1}"
 EXPECT_R="${SNIP_EXPECT_R:-3}"
 EXPECT_V2_FROM="${SNIP_EXPECT_V2_FROM:-5200000}"
+EXPECT_BLOCK_TIME_MS="${SNIP_EXPECT_BLOCK_TIME_MS:-3000}"
+EXPECT_FINALITY_DEPTH="${SNIP_EXPECT_FINALITY_DEPTH:-6}"
 FAIL_CLOSED_TESTS=3
 STAND_IN_FOR="${SNIP_STAND_IN_FOR:-}"
 EXPECT_ARCH="${SNIP_EXPECT_ARCH:-}"
@@ -291,7 +294,7 @@ smoke() {
     exec_logged "$log" "$bin" smoke --rpc-url "$RPC_URL" --require-v2
     SMOKE_OUTPUT=$(cat "$log")
 
-    local expect_params="[1/2] chain_getChainParams $dots OK (chain_id=$EXPECT_CHAIN_ID, R=$EXPECT_R, v2_enabled_from_height=Some($EXPECT_V2_FROM))"
+    local expect_params="[1/2] chain_getChainParams $dots OK (chain_id=$EXPECT_CHAIN_ID, R=$EXPECT_R, v2_enabled_from_height=Some($EXPECT_V2_FROM), block_time_ms=$EXPECT_BLOCK_TIME_MS, finality_depth=$EXPECT_FINALITY_DEPTH)"
     local expect_v2="V2 state: ENABLED_FROM_HEIGHT (v2_enabled_from_height=Some($EXPECT_V2_FROM) → enabled at height $EXPECT_V2_FROM)"
     local missing=""
     for line in "smoke target: $RPC_URL" "$expect_params" "$expect_v2" "smoke: ok"; do

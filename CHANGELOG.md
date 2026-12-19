@@ -15,6 +15,9 @@ in [`docs/reference/chain-compat.md`](docs/reference/chain-compat.md).
 ### Changed
 - **`scripts/platform-validation.sh` checks what a hosted cell runs on** (SNIP #24). With `SNIP_EXPECT_ARCH`, a run fails on another architecture, under Rosetta 2, or (for `x86_64` on macOS) on Apple silicon hardware. With `SNIP_EXPECT_WSL2=1`, it fails unless the kernel is a WSL2 kernel. WSL1 is now reported as `WSL1 (not WSL2)`; before, any WSL was reported as WSL2. Reports add the kernel and CPU, and under WSL the Windows version. The macOS Intel cell of `platform-validation.yml` sets `SNIP_EXPECT_ARCH=x86_64`. Pull-request macOS jobs are named PARTIAL, since their smoke is off.
 
+### Fixed
+- **The read-only smoke check expects the chain-params line as `e2e-helper` prints it** (SNIP #24, SNIP #58), with `block_time_ms` and `finality_depth`, as v0.4.0-rc5 and v0.4.0-rc6 do. `scripts/platform-validation.sh`, `scripts/arm64-systemd-acceptance.sh` and the operator smoke examples now include `block_time_ms` and `finality_depth` (overridable with `SNIP_EXPECT_BLOCK_TIME_MS` and `SNIP_EXPECT_FINALITY_DEPTH`). The old line failed every cell even when the smoke itself passed.
+
 ## [0.4.0-rc6] - 2026-11-24
 
 Release candidate after `v0.4.0-rc5` (2026-11-06), carrying every change merged since then. Prebuilt binaries are Linux x86_64 and, new in this release, Linux aarch64 (static `aarch64-unknown-linux-musl`); every other platform builds from source ([`docs/compatibility/platform-support.md`](docs/compatibility/platform-support.md)).
