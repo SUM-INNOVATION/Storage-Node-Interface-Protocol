@@ -61,6 +61,12 @@ The archives' direct addresses stay routable from the client namespace for
 the whole run, and the restricted client is handed them as bootstrap peers.
 Only SNIP's policy keeps it on the configured path.
 
+The probes share the client namespace, and the restricted `sum-node` listens
+on the probe address too. So the probe tool marks its flows (DSCP CS1), and
+the router counts only marked flows as probes. Every other flow on either
+address counts as the restricted client's, and a positive control checks
+that an unmarked flow from the probe address is counted that way.
+
 The chain RPC (`--rpc-url`) is plain HTTP outside libp2p and outside the
 policy. It stays reachable from the client namespace throughout, so a failed
 transfer during the cut is caused by the cut, not by losing the chain.

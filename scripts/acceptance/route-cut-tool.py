@@ -3,12 +3,14 @@
 
 Subcommands:
 
-  probe-tcp --src IP --dst IP --port N [--timeout S]
+  probe-tcp --src IP --dst IP --port N [--timeout S] [--tos N]
       One TCP connection attempt from source address IP. Prints one JSON
       line; exit 0 when the connection was established, 1 when not.
-  probe-udp --src IP --dst IP --port N [--count N]
+  probe-udp --src IP --dst IP --port N [--count N] [--tos N]
       Send N small datagrams from source address IP. Nothing is expected
       back; the router's counters record them.
+      Probes set IP TOS 32 (DSCP CS1) by default, which the router uses to
+      tell probe flows from the restricted node's; --tos 0 sends unmarked.
   listen-tcp --host IP --ports P[,P...] --seconds N
       Accept TCP connections on each port for N seconds; each one is closed
       when the peer closes it.
@@ -47,6 +49,7 @@ def cmd_probe_tcp(a):
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.settimeout(a.timeout)
     try:
+        s.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, a.tos)
         s.bind((a.src, 0))
         s.connect((a.dst, a.port))
         ok = True
@@ -55,7 +58,7 @@ def cmd_probe_tcp(a):
     finally:
         s.close()
     print(json.dumps({
-        "ok": ok, "src": a.src, "dst": a.dst, "port": a.port,
+        "ok": ok, "src": a.src, "dst": a.dst, "port": a.port, "tos": a.tos,
         "ms": int((time.monotonic() - t0) * 1000), "error": err,
     }))
     return 0 if ok else 1
@@ -64,6 +67,7 @@ def cmd_probe_tcp(a):
 def cmd_probe_udp(a):
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
+        s.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, a.tos)
         s.bind((a.src, 0))
         for i in range(a.count):
             s.sendto(b"snip79-route-cut-probe %d" % i, (a.dst, a.port))
@@ -237,6 +241,7 @@ PC_EXPECTED = (
     ("bypass-detector", True),
     ("rpc-accounted", True),
     ("probe-accounted", True),
+    ("unmarked-probe-address-is-client", True),
     ("cut-drops-relay", True),
     ("cut-is-selective", True),
     ("restore-reopens", True),
@@ -258,28 +263,40 @@ def utc(ts):
     return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(v)) + ".%03dZ" % int((v % 1) * 1000)
 
 
-def scan_log(path):
+def scan_log(paths):
+    """Read one process's tracing output from every given file.
+
+    `sum-node` writes its tracing output to stdout today (next to the
+    `merkle_root:` / `lifecycle:` lines), and errors to stderr; the runner
+    keeps them as `<label>.out` and `<label>.log`. Both are read, so the
+    checks hold whichever stream a build logs to.
+    """
     info = {"policy": None, "warned": {}, "totals": None, "routes": []}
-    try:
-        fh = open(path, errors="replace")
-    except OSError:
-        return info
-    with fh:
-        for raw in fh:
-            line = ANSI.sub("", raw)
-            if "network policy: mdns=" in line:
-                info["policy"] = line.split("network policy: ", 1)[1].strip()
-            elif "network policy: refusal totals" in line:
-                info["totals"] = {k: int(v) for k, v in re.findall(r"\b(total|%s)=(\d+)" % "|".join(SOURCES), line)}
-            elif "network policy: address not in" in line:
-                m = re.search(r'source="?([a-z]+)"?', line)
-                if m:
-                    info["warned"][m.group(1)] = info["warned"].get(m.group(1), 0) + 1
-            elif "connection route" in line:
-                m = re.search(r"remote=(\S+)", line)
-                o = re.search(r"outbound=(\w+)", line)
-                info["routes"].append({"remote": m.group(1) if m else "?", "outbound": o.group(1) if o else "?"})
+    for path in paths:
+        try:
+            fh = open(path, errors="replace")
+        except OSError:
+            continue
+        with fh:
+            _scan_lines(fh, info)
     return info
+
+
+def _scan_lines(fh, info):
+    for raw in fh:
+        line = ANSI.sub("", raw)
+        if "network policy: mdns=" in line:
+            info["policy"] = line.split("network policy: ", 1)[1].strip()
+        elif "network policy: refusal totals" in line:
+            info["totals"] = {k: int(v) for k, v in re.findall(r"\b(total|%s)=(\d+)" % "|".join(SOURCES), line)}
+        elif "network policy: address not in" in line:
+            m = re.search(r'source="?([a-z]+)"?', line)
+            if m:
+                info["warned"][m.group(1)] = info["warned"].get(m.group(1), 0) + 1
+        elif "connection route" in line:
+            m = re.search(r"remote=(\S+)", line)
+            o = re.search(r"outbound=(\w+)", line)
+            info["routes"].append({"remote": m.group(1) if m else "?", "outbound": o.group(1) if o else "?"})
 
 
 def refusals(info, source):
@@ -362,7 +379,7 @@ class Run:
 
     def log(self, label):
         if label not in self._logs:
-            self._logs[label] = scan_log(os.path.join(self.dir, "logs", label + ".log"))
+            self._logs[label] = scan_log([os.path.join(self.dir, "logs", label + ext) for ext in (".out", ".log")])
         return self._logs[label]
 
     def proc(self, label):
@@ -676,12 +693,17 @@ def monitor_check(run, t0, t1, handle):
     if t0 is None or t1 is None:
         return False, "cut timestamps missing"
     def is_insert(text):
-        return "relay_cut" in text and "delete" not in text and text.rstrip().endswith("handle %s" % handle)
+        # `nft -a monitor` ends the line with the handle; without -a it has none.
+        text = text.rstrip()
+        if "relay_cut" not in text or "delete" in text:
+            return False
+        return "# handle" not in text or text.endswith("handle %s" % handle)
 
     # A line is stamped when the monitor's output is read, so the insertion
     # itself may carry a stamp just after `cut.on`; it is the only rule event
-    # allowed inside the window.
-    added = [t for t in lines if is_insert(t[1]) and t[0] <= t0 + 2.0]
+    # allowed inside the window. The rehearsal's insertion is a minute
+    # earlier and falls outside [t0 - 5, t0 + 2].
+    added = [t for t in lines if is_insert(t[1]) and t0 - 5.0 <= t[0] <= t0 + 2.0]
     inside = [t for t in lines if t0 < t[0] < t1 and "snip79" in t[1] and "rule" in t[1] and not is_insert(t[1])]
     removed = [t for t in lines if "delete rule" in t[1] and t[1].rstrip().endswith("handle %s" % handle) and t[0] >= t1]
     ok = not inside and bool(added) and bool(removed)
@@ -792,6 +814,7 @@ def main(argv):
     p.add_argument("--dst", required=True)
     p.add_argument("--port", type=int, required=True)
     p.add_argument("--timeout", type=float, default=3.0)
+    p.add_argument("--tos", type=int, default=32)
     p.set_defaults(fn=cmd_probe_tcp)
 
     p = sub.add_parser("probe-udp")
@@ -799,6 +822,7 @@ def main(argv):
     p.add_argument("--dst", required=True)
     p.add_argument("--port", type=int, required=True)
     p.add_argument("--count", type=int, default=3)
+    p.add_argument("--tos", type=int, default=32)
     p.set_defaults(fn=cmd_probe_udp)
 
     p = sub.add_parser("listen-tcp")

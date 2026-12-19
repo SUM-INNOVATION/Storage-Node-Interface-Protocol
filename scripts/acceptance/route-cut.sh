@@ -117,7 +117,7 @@ HOST_IP=10.79.0.1               # host end; the archives' direct address
 RTR_UP=10.79.0.2
 RTR_DOWN=10.79.2.1
 CLI_IP=10.79.2.2                # the restricted client's only address
-PROBE_IP=10.79.2.3              # probes, kept apart from the client's counters
+PROBE_IP=10.79.2.3              # probes; their flows carry DSCP CS1 (see net_up)
 VIP=10.79.9.1                   # the relay address (the configured path)
 ARCH_TCP=(27901 27902 27903)    # archives' TCP listeners
 ARCH_UDP=(27911 27912 27913)    # archives' QUIC listeners
@@ -230,9 +230,10 @@ cut_off() { # cut_off <tag>
     snap "$1-restored"
 }
 
-# probe <phase> <src: cli|probe> <target: vip|vip2|vip3|direct|rpc> <expect: ok|fail>
+# probe <phase> <src: cli|probe> <target: vip|vip2|vip3|direct|rpc> <expect: ok|fail> [tos]
+# Probes are marked DSCP CS1 (tos 32) unless a tos is given.
 probe() {
-    local ip=$PROBE_IP dst port rc=0
+    local ip=$PROBE_IP dst port rc=0 tos=${5:-32}
     [ "$2" = cli ] && ip=$CLI_IP
     case "$3" in
         vip) dst=$VIP; port=${VIP_TCP[0]} ;;
@@ -242,9 +243,9 @@ probe() {
         rpc) dst=$HOST_IP; port=$RPC_FWD_PORT ;;
         *) die "probe: unknown target $3" ;;
     esac
-    in_cli python3 "$TOOL" probe-tcp --src "$ip" --dst "$dst" --port "$port" --timeout 3 \
+    in_cli python3 "$TOOL" probe-tcp --src "$ip" --dst "$dst" --port "$port" --timeout 3 --tos "$tos" \
         >>"$LOGS/probes.log" 2>&1 || rc=$?
-    ev probe phase="$1" src="$2" target="$3" expect="$4" ok=$((rc == 0)) dst="$dst:$port"
+    ev probe phase="$1" src="$2" target="$3" expect="$4" ok=$((rc == 0)) dst="$dst:$port" tos="$tos"
     PROBE_MET=0
     if { [ "$4" = ok ] && [ "$rc" -eq 0 ]; } || { [ "$4" = fail ] && [ "$rc" -ne 0 ]; }; then PROBE_MET=1; fi
 }
@@ -309,6 +310,9 @@ node() {
         *) die "node: unknown config $cfg" ;;
     esac
     [ "$where" = cli ] && rpc=$RPC_C
+    # stdout (sum-node's tracing output and its `merkle_root:` / `lifecycle:`
+    # lines) goes to <label>.out, stderr (errors) to <label>.log; the report
+    # reads the tracing output from both.
     ev proc.start label="$label" phase="$phase" where="$where" mode="$cfg"
     if [ "$where" = cli ]; then
         in_cli "${envs[@]}" timeout -k 5 "$tmo" "$SUM_NODE" --store-dir "$store" --rpc-url "$rpc" \
@@ -417,7 +421,10 @@ net_up() {
     S ip netns exec "$NS_C" ip route add default via "$RTR_DOWN" src "$CLI_IP"
 
     # Counters are named so every snapshot and sample can be compared. Every
-    # forwarded packet lands in exactly one of them.
+    # forwarded packet lands in exactly one of them. The restricted sum-node
+    # listens on every address of its namespace, the probe address included,
+    # so only flows the probe tool opens (DSCP CS1, conntrack mark 0x79) are
+    # counted as probes; any other flow on either address is the node's.
     in_rtr nft -f - <<EOF
 table ip snip79 {
     counter relay_pass { }
@@ -449,14 +456,14 @@ table ip snip79 {
     chain forward {
         type filter hook forward priority filter; policy accept;
         ct original ip daddr $VIP jump relay
-        ip saddr $PROBE_IP counter name probe accept
-        ip daddr $PROBE_IP counter name probe accept
+        ip saddr $PROBE_IP ip dscp cs1 ct state new ct mark set 0x79
+        ct mark 0x79 counter name probe accept
         ip saddr $CLI_IP ip daddr $HOST_IP tcp dport { $RPC_PORT, $RPC_FWD_PORT } counter name rpc accept
         ip daddr $CLI_IP ip saddr $HOST_IP tcp sport { $RPC_PORT, $RPC_FWD_PORT } counter name rpc accept
-        ip saddr $CLI_IP ct state new counter name client_new_other accept
-        ip daddr $CLI_IP ct state new counter name inbound_new accept
-        ip saddr $CLI_IP counter name client_other_out accept
-        ip daddr $CLI_IP counter name client_other_in accept
+        ip saddr { $CLI_IP, $PROBE_IP } ct state new counter name client_new_other accept
+        ip daddr { $CLI_IP, $PROBE_IP } ct state new counter name inbound_new accept
+        ip saddr { $CLI_IP, $PROBE_IP } counter name client_other_out accept
+        ip daddr { $CLI_IP, $PROBE_IP } counter name client_other_in accept
         counter name other accept
     }
 }
@@ -468,8 +475,8 @@ EOF
     } >"$OUT/topology.txt" 2>&1
     ev net.ready vip="$VIP" host_ip="$HOST_IP" cli_ip="$CLI_IP" probe_ip="$PROBE_IP"
 
-    # Rule changes in the router, timestamped as they happen.
-    ( in_rtr stdbuf -oL nft monitor rules 2>&1 | while IFS= read -r line; do
+    # Rule changes in the router, with their handles, timestamped as they happen.
+    ( in_rtr stdbuf -oL nft -a monitor rules 2>&1 | while IFS= read -r line; do
           printf '%s %s\n' "$(now)" "$line"
       done >>"$OUT/nft-monitor.log" ) &
     MONITOR_PID=$!
@@ -575,6 +582,11 @@ positive_controls() {
     snap pc-5
     r=$(cdelta pc-4 pc-5 probe); n=$(cdelta pc-4 pc-5 client_new_other)
     pc probe-accounted $((met && r > 0 && n == 0)) "probe address -> relay and direct: connected=$met, probe +$r, client_new_other +$n"
+
+    probe pc probe direct ok 0; met=$PROBE_MET
+    snap pc-5b
+    r=$(cdelta pc-5 pc-5b probe); n=$(cdelta pc-5 pc-5b client_new_other)
+    pc unmarked-probe-address-is-client $((met && r == 0 && n >= 1)) "probe address -> direct without the probe mark: connected=$met, probe +$r, client_new_other +$n (the restricted node's traffic on the probe address is not hidden as probe traffic)"
 
     cut_on rehearsal
     met=1
