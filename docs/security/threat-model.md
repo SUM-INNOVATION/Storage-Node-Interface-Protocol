@@ -97,14 +97,29 @@ via:
   a 50-block deadline and a 5% slash. Targeting rules depend on
   the `assignment_targeting` gate — see
   [`../protocol/proof-of-retrievability.md`](../protocol/proof-of-retrievability.md).
+  A valid proof demonstrates knowledge of the chunk's hash and
+  Merkle path, not possession of its bytes (see
+  [What a valid proof shows](../protocol/proof-of-retrievability.md#what-a-valid-proof-shows)).
 
 None of these are cryptographic guarantees against a chain-level
 adversary — they inherit the SUM Chain's Byzantine-fault
-assumptions. Within those assumptions, an archive that cheats
-loses stake until it is ejected from the network.
+assumptions. Within those assumptions, an archive that misses its
+challenges loses stake until it is ejected from the network. An
+archive running SNIP as published that loses a chunk misses the
+challenge on it; an archive whose software answers without the
+bytes is not caught by the proof.
 
 ## What SNIP does NOT defend against
 
+- **An archive that keeps answering without the bytes.** A storage
+  proof shows knowledge of a chunk's hash and Merkle path, not
+  possession of the chunk, so the chain's challenges do not prove
+  that an archive still stores what it was assigned. Durability rests
+  on archives running SNIP as published, replication, and owners'
+  downloads; see
+  [What a valid proof shows](../protocol/proof-of-retrievability.md#what-a-valid-proof-shows).
+  A proof that requires the bytes is on the roadmap
+  ([`../roadmap/roadmap.md`](../roadmap/roadmap.md#byte-possession-storage-proofs)).
 - **Forward secrecy on revoke.** `revoke` removes the chain-side
   access entry but does not rotate `K_file`. A revoked recipient
   who cached the ciphertext + their old bundle can still decrypt
