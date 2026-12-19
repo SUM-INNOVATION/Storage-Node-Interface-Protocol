@@ -1,16 +1,37 @@
 # Post-publish install smoke — manual dispatch only.
 #
-# Runs the documented curl-pipe install line (README,
+# install-smoke: runs the documented curl-pipe install line (README,
 # docs/getting-started/install.md, docs/release/release-checklist.md
 # § 8a) against an already PUBLISHED release, on fresh GitHub-hosted
 # runners, then checks `sum-node --version`. It reads only the public
-# release URLs: no checkout, no secrets, read-only token. It never runs
-# on push, pull request or tag, and it never creates, edits or
-# publishes a release.
+# release URLs: no checkout, no secrets, read-only token.
 # The ubuntu-24.04-arm cell installs the linux-aarch64 tarball, so it
 # passes only for releases that carry one (the first tag cut after
 # SNIP #58's release wiring, and later); earlier releases are x86_64-only.
-# It uses no third-party actions.
+#
+# arm64-systemd (SNIP #58): on a fresh native arm64 runner
+# (ubuntu-24.04-arm), scripts/arm64-systemd-acceptance.sh takes the
+# published release's own assets (nothing is built) and
+#   1. checks the release is published with exactly its four assets,
+#      verifies SHA256SUMS and the linux-aarch64 tarball's digest against
+#      its SHA256SUMS line (and against aarch64_sha256 when given), runs
+#      scripts/verify-release-assets.sh, installs with the published
+#      install.sh and checks the installed binaries are the verified ones;
+#   2. checks `file` (static ELF aarch64) and `sum-node --version`;
+#   3. runs the read-only `e2e-helper smoke --require-v2` (two read RPC
+#      methods; no key);
+#   4. runs `sum-node listen` as a systemd service with no key file, mDNS
+#      off and outbound dials limited to loopback, checks it is still
+#      active after hold_seconds, then stops it and checks for a clean,
+#      graceful exit.
+# It checks out this repository only for those scripts. It is a hosted
+# VM, not robot hardware: physical robot deployment testing is a separate,
+# non-blocking record.
+#
+# Neither job runs on push, pull request or tag, and neither creates,
+# edits or publishes a release. Both read with a read-only token and no
+# secrets. The only action used is actions/checkout, pinned to the same
+# full commit SHA as the other workflows.
 
 name: release install smoke
 
@@ -21,6 +42,23 @@ on:
         description: Published release tag to install (vX.Y.Z or vX.Y.Z-rcN)
         required: true
         type: string
+      aarch64_sha256:
+        description: >-
+          arm64-systemd only: optional SHA-256 the linux-aarch64 tarball
+          must have (the digest recorded at publication)
+        required: false
+        type: string
+        default: ''
+      hold_seconds:
+        description: 'arm64-systemd only: seconds the service must stay active (10-1800)'
+        required: false
+        type: number
+        default: 60
+      rpc_url:
+        description: 'arm64-systemd only: public read-only RPC for the smoke'
+        required: false
+        type: string
+        default: https://rpc.sumchain.io
 
 permissions:
   contents: read
@@ -59,3 +97,24 @@ jobs:
           echo "$out"
           test "$out" = "sum-node ${TAG#v}"
           test -x "$HOME/.local/bin/e2e-helper"
+
+  arm64-systemd:
+    name: >-
+      arm64 systemd acceptance of published ${{ inputs.tag }}
+      (native arm64, GitHub-hosted ubuntu-24.04-arm; not robot hardware)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    env:
+      TAG: ${{ inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+      SNIP_EXPECT_AARCH64_SHA256: ${{ inputs.aarch64_sha256 }}
+      SNIP_HOLD_SECS: ${{ inputs.hold_seconds }}
+      SNIP_RPC_URL: ${{ inputs.rpc_url }}
+    steps:
+      - name: Checkout (scripts only; the binaries come from the release)
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: 'SNIP #58: install, --version/file, read-only smoke, systemd start/stop'
+        run: scripts/arm64-systemd-acceptance.sh "$TAG"

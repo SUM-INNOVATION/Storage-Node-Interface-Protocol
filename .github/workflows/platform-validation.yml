@@ -6,21 +6,37 @@
 # on any difference, then writes a #24 § 7 report to the job summary.
 #
 # Cells:
-#   macOS arm64             macos-26           § 2.2 + § 2.3
+#   macOS arm64             macos-26           § 2.2 + § 2.3 (smoke on
+#                                              workflow_dispatch only)
 #   macOS Intel             macos-26-intel     § 2.2 + § 2.3; workflow_dispatch
 #                                              only ("Skip unless requested")
+#   WSL2                    windows-2025       § 3.1 install, § 3.2, § 1,
+#                                              § 3.3, § 3.4 inside WSL2 Ubuntu
+#                                              24.04; workflow_dispatch only
 #   STAND-IN for WSL2       ubuntu:24.04       § 3.2 setup, § 1 rustup, § 3.4
 #   STAND-IN for Crostini   debian:12 x86_64   § 4.2 setup, § 1 rustup, § 4.4
 #   STAND-IN for Crostini   debian:12 aarch64  same, on an arm64 runner
 #   Windows fail-closed     windows-2025       refusal only (SNIP #49)
+#
+# GENUINE HOSTED CELLS. The macOS cells and the WSL2 cell run on the real
+# platform, in GitHub-hosted VMs, not on a tester's machine:
+#   - macOS Intel is macOS on Intel hardware. The script fails unless
+#     `uname -m` is x86_64, the process is not translated by Rosetta 2 and
+#     the hardware is not Apple silicon (SNIP_EXPECT_ARCH).
+#   - WSL2 is a WSL2 Ubuntu distribution on Windows Server 2025, with the
+#     repository cloned into the WSL2 filesystem. The job fails unless the
+#     distribution runs a WSL2 kernel (SNIP_EXPECT_WSL2), so a WSL1 runner
+#     cannot pass as WSL2. Windows Server 2025 is not a Windows 10/11
+#     desktop; the report records the Windows version.
 #
 # STAND-INS ARE NOT WSL2 OR CROSTINI COVERAGE. They run the documented apt
 # and rustup commands in a plain container on a GitHub-hosted Linux runner,
 # so they check only the setup snippets and the build on that userland.
 # There is no WSL kernel, NAT or /mnt/c and no ChromeOS VM or container.
 # A stand-in result never closes, or counts towards, the #24 WSL2 or
-# Crostini cells; § 8 still needs a report from a tester on the real
-# platform. The script labels every stand-in report and verdict as such.
+# Crostini cells. GitHub has no hosted ChromeOS runner, so the Crostini
+# cell still needs a report from a tester on a Chromebook (§ 8). The
+# script labels every stand-in report and verdict as such.
 #
 # The Windows job is NOT native Windows support: native Windows is not a
 # SNIP target (SNIP #49). It checks only that store publication and the
@@ -68,15 +84,20 @@ env:
 
 jobs:
   macos:
-    name: macOS ${{ matrix.cell.arch }} client (§ 2.2 + § 2.3)
+    name: >-
+      macOS ${{ matrix.cell.arch }} client
+      (${{ github.event_name == 'workflow_dispatch' && '§ 2.2 + § 2.3' || '§ 2.2 only, smoke off on pull requests: PARTIAL' }};
+      GitHub-hosted ${{ matrix.cell.runner }})
     runs-on: ${{ matrix.cell.runner }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        cell: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '[{"runner":"macos-26","arch":"arm64"},{"runner":"macos-26-intel","arch":"x86_64"}]' || '[{"runner":"macos-26","arch":"arm64"}]') }}
+        cell: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '[{"runner":"macos-26","arch":"arm64","note":"GitHub-hosted macOS VM on Apple silicon, not a tester machine"},{"runner":"macos-26-intel","arch":"x86_64","note":"GitHub-hosted macOS VM on Intel hardware, checked to be neither Rosetta 2 nor Apple silicon; not a tester machine"}]' || '[{"runner":"macos-26","arch":"arm64","note":"GitHub-hosted macOS VM on Apple silicon, not a tester machine"}]') }}
     env:
       SNIP_PLATFORM_LABEL: macOS (${{ matrix.cell.arch }}, GitHub-hosted ${{ matrix.cell.runner }})
+      SNIP_CELL_NOTE: ${{ matrix.cell.note }}
+      SNIP_EXPECT_ARCH: ${{ matrix.cell.arch }}
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
@@ -91,6 +112,82 @@ jobs:
 
       - name: '#24 § 2.2 + § 2.3'
         run: scripts/platform-validation.sh client
+
+  wsl2:
+    name: >-
+      WSL2 client, genuine WSL2 (Ubuntu 24.04 in WSL2 on GitHub-hosted
+      windows-2025, Windows Server 2025; § 3.1-3.4)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: windows-2025
+    timeout-minutes: 120
+    env:
+      DISTRO: Ubuntu-24.04
+      WSL_UTF8: '1'
+    steps:
+      # Fails, rather than falling back, when the runner cannot run WSL2: a
+      # WSL1 distribution or a container would not be the WSL2 cell.
+      - name: '#24 § 3.1 install Ubuntu in WSL2; fail unless it runs a WSL2 kernel'
+        shell: pwsh
+        run: |
+          function Get-Distros {
+            @(wsl --list --quiet | ForEach-Object { ($_ -replace "`0", '').Trim() } | Where-Object { $_ })
+          }
+          wsl --version
+          wsl --status
+          wsl --set-default-version 2
+          if ($LASTEXITCODE -ne 0) { throw "wsl --set-default-version 2 failed (exit $LASTEXITCODE): no WSL2 on this runner" }
+          wsl --install --distribution $env:DISTRO --web-download --no-launch
+          if ($LASTEXITCODE -ne 0) { throw "wsl --install failed (exit $LASTEXITCODE)" }
+          if ((Get-Distros) -notcontains $env:DISTRO) {
+            # A store-style package registers through its launcher instead.
+            $launcher = Get-Command ubuntu2404.exe -ErrorAction SilentlyContinue
+            if ($launcher) { & $launcher.Source install --root }
+          }
+          $distros = Get-Distros
+          if ($distros -notcontains $env:DISTRO) { throw "$env:DISTRO is not registered; found: $($distros -join ', ')" }
+          wsl --list --verbose
+          $kernel = (wsl --distribution $env:DISTRO --user root --exec uname -r | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) { throw "$env:DISTRO did not start (exit $LASTEXITCODE): no WSL2 on this runner" }
+          Write-Output "WSL kernel: $kernel"
+          if ($kernel -notmatch '(?i)microsoft-standard') { throw "not WSL2: kernel '$kernel' (WSL1 reports 4.4.0-<build>-Microsoft)" }
+          exit 0
+
+      # The repository is cloned inside WSL2 at this run's commit, as § 3.3
+      # says, not checked out on the Windows side.
+      - name: '#24 § 3.2, § 1, § 3.3 and § 3.4 inside WSL2 (as root, so without sudo)'
+        shell: bash
+        env:
+          MSYS_NO_PATHCONV: '1'
+          SNIP_COMMIT: ${{ github.sha }}
+          SNIP_PLATFORM_LABEL: WSL2 (Ubuntu 24.04 in WSL2, GitHub-hosted windows-2025)
+          SNIP_CELL_NOTE: Genuine WSL2 on a GitHub-hosted Windows Server 2025 VM, not a Windows 10/11 desktop and not a tester machine
+          WSLENV: SNIP_COMMIT/u:SNIP_SMOKE/u:SNIP_RPC_URL/u:SNIP_PLATFORM_LABEL/u:SNIP_CELL_NOTE/u:SNIP_HOST_OS_VERSION/u:GITHUB_REF_NAME/u:GITHUB_STEP_SUMMARY/up
+        run: |
+          set -eu
+          SNIP_HOST_OS_VERSION="$(cmd //c ver | tr -d '\r' | grep .)"
+          export SNIP_HOST_OS_VERSION
+          echo "Windows: $SNIP_HOST_OS_VERSION"
+          # One brace group: bash reads all of it before running anything, and
+          # no command inside can read the rest of the script from stdin.
+          wsl.exe --distribution "$DISTRO" --user root --exec bash -s <<'EOF'
+          {
+          set -eu
+          export DEBIAN_FRONTEND=noninteractive
+          echo "inside WSL: $(uname -sr)"
+          apt update
+          apt install -y build-essential pkg-config libssl-dev git make curl
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+          . "$HOME/.cargo/env"
+          cd ~
+          git clone https://github.com/SUM-INNOVATION/Storage-Node-Interface-Protocol.git
+          cd Storage-Node-Interface-Protocol
+          git fetch --quiet origin "$SNIP_COMMIT"
+          git checkout --quiet --detach "$SNIP_COMMIT"
+          case "$PWD" in /mnt/*) echo "error: the working tree is on a Windows drive: $PWD" >&2; exit 1 ;; esac
+          echo "working tree: $PWD ($(stat -f -c %T .))"
+          SNIP_EXPECT_WSL2=1 SNIP_EXPECT_ARCH=x86_64 scripts/platform-validation.sh client
+          } </dev/null
+          EOF
 
   linux-stand-ins:
     name: ${{ matrix.cell.name }}
