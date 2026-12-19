@@ -36,6 +36,15 @@
 # report and verdict then say STAND-IN: such a run is not coverage of that
 # platform and never closes its #24 cell.
 #
+# A hosted cell states what its runner must be, so a misrouted or emulated
+# runner fails instead of being reported as that cell:
+#   SNIP_EXPECT_ARCH=<uname -m>  fail unless `uname -m` is this; on macOS
+#                                also fail when the process runs translated
+#                                by Rosetta 2, or when x86_64 is expected on
+#                                Apple silicon hardware
+#   SNIP_EXPECT_WSL2=1           fail unless the kernel is a WSL2 kernel
+#                                (WSL1 reports a 4.4.0-*-Microsoft kernel)
+#
 # Prints a § 7 report on stdout (also appended to $GITHUB_STEP_SUMMARY when
 # set). Exit 0 = PASS or PARTIAL (no check failed), 1 = a check failed,
 # 2 = usage error or wrong platform for the mode.
@@ -48,6 +57,8 @@ EXPECT_R="${SNIP_EXPECT_R:-3}"
 EXPECT_V2_FROM="${SNIP_EXPECT_V2_FROM:-5200000}"
 FAIL_CLOSED_TESTS=3
 STAND_IN_FOR="${SNIP_STAND_IN_FOR:-}"
+EXPECT_ARCH="${SNIP_EXPECT_ARCH:-}"
+EXPECT_WSL2="${SNIP_EXPECT_WSL2:-0}"
 export CARGO_TERM_COLOR=never
 
 usage() {
@@ -113,6 +124,18 @@ is_windows_native() {
     [ "${OS:-}" = Windows_NT ]
 }
 
+# By kernel release: WSL2 runs a real Linux kernel built by Microsoft,
+# "<ver>-microsoft-standard-WSL2"; WSL1 has no Linux kernel and reports
+# "4.4.0-<build>-Microsoft".
+is_wsl() {
+    case "$(uname -r)" in *[Mm]icrosoft*) return 0 ;; esac
+    return 1
+}
+is_wsl2() {
+    case "$(uname -r)" in *[Mm]icrosoft-[Ss]tandard*) return 0 ;; esac
+    return 1
+}
+
 detect_platform() {
     if [ -n "${SNIP_PLATFORM_LABEL:-}" ]; then
         echo "$SNIP_PLATFORM_LABEL"
@@ -120,8 +143,10 @@ detect_platform() {
         echo "Windows native"
     elif [ "$(uname -s)" = Darwin ]; then
         echo "macOS"
-    elif grep -qi microsoft /proc/version 2>/dev/null; then
+    elif is_wsl2; then
         echo "WSL2"
+    elif is_wsl; then
+        echo "WSL1 (not WSL2)"
     elif [ -e /dev/.cros_milestone ]; then
         echo "Crostini"
     else
@@ -141,6 +166,62 @@ os_version() {
     else
         uname -sr
     fi
+    if is_wsl; then
+        echo "Windows host: $(windows_host_version)"
+    fi
+}
+
+# #24 § 7 asks WSL2 reports for the Windows version too. SNIP_HOST_OS_VERSION
+# wins; otherwise ask Windows through WSL interop (from a Windows path, so
+# cmd.exe does not warn about a UNC working directory).
+windows_host_version() {
+    local v=${SNIP_HOST_OS_VERSION:-}
+    if [ -z "$v" ] && command -v cmd.exe >/dev/null 2>&1; then
+        v=$(cd /mnt/c 2>/dev/null && cmd.exe /c ver 2>/dev/null | tr -d '\r' | grep .)
+    fi
+    echo "${v:-unknown (record winver)}"
+}
+
+cpu_model() {
+    if [ "$(uname -s)" = Darwin ]; then
+        sysctl -n machdep.cpu.brand_string 2>/dev/null
+    elif [ -r /proc/cpuinfo ]; then
+        sed -n 's/^model name[[:space:]]*: //p' /proc/cpuinfo | head -n 1
+    fi
+}
+
+# What a hosted cell must be (SNIP_EXPECT_ARCH, SNIP_EXPECT_WSL2).
+check_platform() {
+    local arch bad=0
+    arch=$(uname -m)
+    if [ -n "$EXPECT_ARCH" ]; then
+        if [ "$arch" != "$EXPECT_ARCH" ]; then
+            fail "platform: uname -m is $arch, expected $EXPECT_ARCH"
+            bad=1
+        fi
+        if [ "$(uname -s)" = Darwin ]; then
+            if [ "$(sysctl -n sysctl.proc_translated 2>/dev/null)" = 1 ]; then
+                fail "platform: this process runs translated by Rosetta 2, not natively"
+                bad=1
+            fi
+            if [ "$EXPECT_ARCH" = x86_64 ] && [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ]; then
+                fail "platform: Apple silicon hardware, not an Intel Mac"
+                bad=1
+            fi
+        fi
+    fi
+    if [ "$EXPECT_WSL2" = 1 ] && ! is_wsl2; then
+        fail "platform: not a WSL2 kernel ($(uname -r))"
+        bad=1
+    fi
+    if [ "$bad" -ne 0 ]; then
+        result "Platform check: FAIL"
+        return 1
+    fi
+    local what=""
+    [ -z "$EXPECT_ARCH" ] || what="native $EXPECT_ARCH"
+    [ "$EXPECT_WSL2" != 1 ] || what="${what:+$what, }WSL2 kernel $(uname -r)"
+    [ -z "$what" ] || result "Platform check: pass ($what)"
 }
 
 # § 1: SNIP pins a minimum Rust (workspace rust-version).
@@ -260,6 +341,8 @@ OS version:
 $(os_version | sed 's/^/  /')
 
 Architecture: $(uname -m)
+Kernel: $(uname -sr)
+CPU: $(cpu_model)
 Rust version: $(rustc --version 2>&1)
 Cargo version: $(cargo --version 2>&1)
 Commit under test: $(git rev-parse HEAD 2>&1)
@@ -297,7 +380,7 @@ case "$MODE" in
             exit 2
         fi
         ran "cargo --version; rustc --version; git rev-parse HEAD"
-        if check_toolchain && build_and_test && [ "$SMOKE" -eq 1 ]; then
+        if check_platform && check_toolchain && build_and_test && [ "$SMOKE" -eq 1 ]; then
             smoke
         fi
         scope="read-only"

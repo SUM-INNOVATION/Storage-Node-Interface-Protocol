@@ -139,8 +139,9 @@ concerns:
   posture; use a Mac mini or dedicated host if you go this route.
 - launchd plist templates are not in-tree yet (deferred).
 
-Intel mac (`x86_64-apple-darwin`) is skipped from the default
-matrix; add a CI lane on request.
+Intel Mac (`x86_64-apple-darwin`) is not in the pull-request matrix.
+The hosted platform-validation workflow has a manual-dispatch Intel cell
+(below).
 
 ### Windows — recommended path is WSL2
 
@@ -254,22 +255,28 @@ provision a Linux VPS.
 the #24 validation instructions through `scripts/platform-validation.sh`
 on GitHub-hosted runners. What each job is evidence for:
 
-| Job | Runner | Evidence for |
-| --- | --- | --- |
-| macOS arm64 client | `macos-26` | The macOS client cell: § 2.2 build and tests; the § 2.3 smoke on manual dispatch only |
-| macOS Intel client | `macos-26-intel`, manual dispatch only | The same, on Intel |
-| STAND-IN for WSL2 | `ubuntu:24.04` container on `ubuntu-24.04` | The § 3.2 setup snippet and the build on the Ubuntu userland. **Not WSL2 coverage.** |
-| STAND-IN for Crostini (x86_64, aarch64) | `debian:12` container on `ubuntu-24.04` / `ubuntu-24.04-arm` | The § 4.2 setup snippet and the build on the Debian userland. **Not Crostini coverage.** |
-| Windows fail-closed | `windows-2025` | Only that store publication and the store lease refuse (SNIP #49). **Not native Windows support:** the client is never built or run. |
+| Job | Runner | Kind | Evidence for |
+| --- | --- | --- | --- |
+| macOS arm64 client | `macos-26` | Genuine, hosted VM | The macOS client cell on Apple silicon: § 2.2 build and tests; the § 2.3 smoke on manual dispatch only. |
+| macOS Intel client | `macos-26-intel`, manual dispatch only | Genuine, hosted VM | The macOS client cell on Intel (§ 2.2 + § 2.3). The script fails unless `uname -m` is `x86_64`, the process is not translated by Rosetta 2 and the hardware is not Apple silicon. |
+| WSL2 client | Ubuntu 24.04 in WSL2 on `windows-2025`, manual dispatch only | Genuine WSL2, hosted VM | The WSL2 client cell: § 3.1 install, § 3.2 setup, § 3.3 (repository in the WSL2 filesystem) and § 3.4 build, tests and smoke. The job fails unless the distribution runs a WSL2 kernel, so WSL1 cannot pass. The host is Windows Server 2025, not a Windows 10/11 desktop. |
+| STAND-IN for WSL2 | `ubuntu:24.04` container on `ubuntu-24.04` | **Stand-in** | The § 3.2 setup snippet and the build on the Ubuntu userland. **Not WSL2 coverage.** |
+| STAND-IN for Crostini (x86_64, aarch64) | `debian:12` container on `ubuntu-24.04` / `ubuntu-24.04-arm` | **Stand-in** | The § 4.2 setup snippet and the build on the Debian userland. **Not Crostini coverage.** |
+| Windows fail-closed | `windows-2025` | Refusal check only | Only that store publication and the store lease refuse (SNIP #49). **Not native Windows support:** the client is never built or run. |
 
+- **Hosted genuine cells are not tester machines.** The macOS and WSL2
+  jobs run the real platform in GitHub-hosted VMs. Each report names the
+  runner, the kernel, the CPU and, for WSL2, the Windows version.
 - **Stand-ins are not WSL2 or Crostini.** The stand-in jobs have no WSL
   kernel, NAT or `/mnt/c`, and no ChromeOS VM or container.
   - Their results never close the WSL2 or Crostini cells, and never
     count towards them under any promotion criterion below.
-  - Those cells still need a report from a tester on the real platform.
+  - GitHub has no hosted ChromeOS runner. The Crostini cell still needs
+    a report from a tester on a Chromebook.
   - The script marks every stand-in report and verdict `STAND-IN`.
 - **Pull-request runs stop after the tests and report PARTIAL.** The
-  smoke reads two RPC methods and runs only on manual dispatch.
+  smoke reads two RPC methods and runs only on manual dispatch. The
+  Intel and WSL2 cells run only on manual dispatch.
 - **Never run:** client writes and archive mode.
 
 ## Promotion criteria (Experimental → Supported)
