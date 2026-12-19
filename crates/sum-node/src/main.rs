@@ -334,6 +334,70 @@ enum Command {
         activation_wait_secs: u64,
     },
 
+    /// Prepare a file offline, to publish later with `publish` (no network,
+    /// no transaction). Public: a copy of the file is chunked into `--out`;
+    /// the same file (contents and name) always gives the same directory
+    /// and merkle root. Private: the file is encrypted under a fresh file
+    /// key into `--out`, which keeps the ciphertext, the encrypted manifest
+    /// and the file key wrapped to the owner and to each `--recipient`; the
+    /// file key and the plaintext are never written, and only public keys
+    /// are needed. `--out` must not exist or be empty (Public: or hold this
+    /// same preparation). Prints `merkle_root:`, `visibility:` and
+    /// `prepared:`. Exit status: 0 prepared; 1 any error, with no `--out`
+    /// left behind.
+    PrepareOffline {
+        /// The file to prepare.
+        path: PathBuf,
+        /// The directory to write; created.
+        #[arg(long)]
+        out: PathBuf,
+        /// `public` (default) or `private`.
+        #[arg(long, default_value = "public", value_parser = ["public", "private"])]
+        visibility: String,
+        /// Private: the owner, `<base58 L1 address>:<X25519 public key, 64
+        /// hex>`. Without it, the owner is the `--key-file` account, of
+        /// which only the public keys are used.
+        #[arg(long)]
+        owner: Option<String>,
+        /// Private: a recipient, `<base58 L1 address>:<X25519 public key,
+        /// 64 hex>` or `<address>:<key>:<expires_at_height>`. Repeatable.
+        /// The keys are taken as given (no chain lookup); each must be the
+        /// key the recipient registered with `register-encryption-key`.
+        #[arg(long = "recipient")]
+        recipients: Vec<String>,
+    },
+
+    /// Publish a directory written by `prepare-offline` (Public or Private)
+    /// with `--key-file`, which must be the owner's key for a Private one:
+    /// register, push and activate the file from where the chain stands.
+    /// Each transaction is signed now, with the nonce the chain assigns,
+    /// and recorded in the directory's journal before it is sent. Run it
+    /// again, on the same directory, after any failure or interruption: it
+    /// never signs a transaction while an earlier one could still execute,
+    /// so no fee is charged twice and nothing is registered twice.
+    ///
+    /// Exit status: 0 Active (`lifecycle: Active`); 3 still Pending
+    /// (`lifecycle: Pending`): run `publish` again; 4 Abandoned on chain; 1
+    /// any error (nothing registered by this run, or a recorded transaction
+    /// that failed or is unconfirmed: run `publish` again).
+    Publish {
+        /// The prepared directory.
+        dir: PathBuf,
+        /// Wall-clock timeout for the chunk-push wave.
+        #[arg(long, default_value = "120")]
+        push_wait_secs: u64,
+        /// Wall-clock timeout for the manifest-push wave.
+        #[arg(long, default_value = "60")]
+        manifest_push_wait_secs: u64,
+        /// Wall-clock timeout for the coverage poll before activation.
+        #[arg(long, default_value = "300")]
+        activation_wait_secs: u64,
+        /// Koppa base units to lock in the file's fee pool at registration,
+        /// as for `ingest-v2`. Default `0`.
+        #[arg(long, env = "SUM_FEE_DEPOSIT", default_value = "0")]
+        fee_deposit: u64,
+    },
+
     /// Re-push every chunk of a registered V2 file (`Pending` or `Active`)
     /// to every archive the file's latest assignment epoch assigns it to,
     /// and the file's manifest to each of those archives, so archives that
@@ -712,6 +776,48 @@ async fn main() -> Result<()> {
             if code != sum_node::ingest_v2::resume_exit::ACTIVE {
                 // The `lifecycle:` line is already printed; make sure it
                 // reaches a pipe before the process ends.
+                use std::io::Write;
+                let _ = std::io::stdout().flush();
+                std::process::exit(code);
+            }
+            Ok(())
+        }
+        Command::PrepareOffline {
+            path,
+            out,
+            visibility,
+            owner,
+            recipients,
+        } => run_prepare_offline(seed, path, out, visibility, owner, recipients),
+        Command::Publish {
+            dir,
+            push_wait_secs,
+            manifest_push_wait_secs,
+            activation_wait_secs,
+            fee_deposit,
+        } => {
+            let seed = seed.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "publish requires --key-file (registration and activation are signed at \
+                     publication)"
+                )
+            })?;
+            let code = run_publish_prepared(
+                keypair,
+                seed,
+                cli.rpc_url.clone(),
+                cli.chain_id,
+                cli.attest_fee,
+                cli.profile,
+                net_config,
+                dir,
+                push_wait_secs,
+                manifest_push_wait_secs,
+                activation_wait_secs,
+                fee_deposit,
+            )
+            .await?;
+            if code != sum_node::ingest_v2::resume_exit::ACTIVE {
                 use std::io::Write;
                 let _ = std::io::stdout().flush();
                 std::process::exit(code);
@@ -1813,6 +1919,186 @@ async fn run_resume_v2(
         }
         sum_node::ingest_v2::IngestOutcome::Failed { stage, source, .. } => {
             warn!(?stage, %source, "RESUME: failed");
+        }
+    }
+    net.shutdown().await?;
+    Ok(outcome.resume_exit_code())
+}
+
+/// `prepare-offline`: write a prepared directory, offline.
+fn run_prepare_offline(
+    seed: Option<[u8; 32]>,
+    path: PathBuf,
+    out: PathBuf,
+    visibility: String,
+    owner: Option<String>,
+    recipients: Vec<String>,
+) -> Result<()> {
+    use sum_node::ingest_v2::offline::{PreparedPrivate, PreparedPublic};
+    use sum_node::ingest_v2::{PrivateIngestSpec, PrivateRecipient};
+
+    if visibility == "public" {
+        if owner.is_some() || !recipients.is_empty() {
+            anyhow::bail!("--owner and --recipient are meaningful only with --visibility private");
+        }
+        let prepared = PreparedPublic::create_from_file(&path, &out)?;
+        println!("merkle_root: 0x{}", hex::encode(prepared.merkle_root()));
+        println!("visibility: public");
+        println!("prepared: {}", prepared.dir().display());
+        return Ok(());
+    }
+    let (owner_l1_address, owner_x25519_pubkey) = match owner {
+        Some(raw) => {
+            let (addr, key, expiry) = parse_offline_party(&raw)?;
+            if expiry.is_some() {
+                anyhow::bail!("--owner {raw:?}: the owner's access has no expiry");
+            }
+            (addr, key)
+        }
+        None => {
+            let seed = seed.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "prepare-offline --visibility private needs --owner \
+                     <address>:<x25519 key>, or --key-file to derive them"
+                )
+            })?;
+            let keypair = identity::keypair_from_seed(&seed)?;
+            let addr = identity::l1_address_from_keypair(&keypair);
+            (addr, sum_crypto::x25519_keypair_from_ed25519_seed(&seed).1)
+        }
+    };
+    let mut parsed = Vec::with_capacity(recipients.len());
+    for raw in &recipients {
+        let (l1_address, x25519_pubkey, expires_at) = parse_offline_party(raw)?;
+        parsed.push(PrivateRecipient {
+            l1_address,
+            x25519_pubkey,
+            expires_at,
+        });
+    }
+    let spec = PrivateIngestSpec {
+        owner_l1_address,
+        owner_x25519_pubkey,
+        recipients: parsed,
+    };
+    let prepared = PreparedPrivate::create_from_file(&path, &spec, &out)?;
+    println!("merkle_root: 0x{}", hex::encode(prepared.merkle_root()));
+    println!("visibility: private");
+    println!("owner: {}", sum_net::l1_address_base58(&prepared.owner()));
+    println!("prepared: {}", prepared.dir().display());
+    Ok(())
+}
+
+/// `<base58 L1 address>:<X25519 public key hex>[:<expires_at_height>]`.
+fn parse_offline_party(s: &str) -> Result<([u8; 20], [u8; 32], Option<u64>)> {
+    let mut parts = s.split(':');
+    let (Some(addr), Some(key)) = (parts.next(), parts.next()) else {
+        anyhow::bail!("{s:?}: expected <address>:<x25519 public key hex>[:<expires_at_height>]");
+    };
+    let expires_at = match parts.next() {
+        None => None,
+        Some(h) => Some(
+            h.parse::<u64>()
+                .map_err(|_| anyhow::anyhow!("{s:?}: expires_at must be a u64 block height"))?,
+        ),
+    };
+    if parts.next().is_some() {
+        anyhow::bail!("{s:?}: too many ':'-separated fields");
+    }
+    let addr = sum_net::l1_address_from_base58(addr).map_err(|e| anyhow::anyhow!("{s:?}: {e}"))?;
+    let key: [u8; 32] = hex::decode(key.trim_start_matches("0x"))
+        .ok()
+        .and_then(|b| b.try_into().ok())
+        .ok_or_else(|| anyhow::anyhow!("{s:?}: the X25519 public key must be 64 hex digits"))?;
+    Ok((addr, key, expires_at))
+}
+
+/// `publish`: publish a prepared directory (`IngestPipeline::publish_prepared`).
+#[allow(clippy::too_many_arguments)]
+async fn run_publish_prepared(
+    keypair: Keypair,
+    seed: [u8; 32],
+    rpc_url: String,
+    chain_id_arg: u64,
+    fee_per_tx: u128,
+    profile: NodeProfile,
+    net_config: NetConfig,
+    dir: PathBuf,
+    push_wait_secs: u64,
+    manifest_push_wait_secs: u64,
+    activation_wait_secs: u64,
+    fee_deposit: u64,
+) -> Result<i32> {
+    use sum_node::ingest_v2::IngestOutcome;
+
+    let l1_addr = identity::l1_address_from_keypair(&keypair);
+    let rpc = Arc::new(L1RpcClient::new(rpc_url));
+    let defaults = sum_node::ingest_v2::IngestParamsDefaults {
+        poll_interval: Duration::from_secs(2),
+        activation_wait_secs: Duration::from_secs(activation_wait_secs),
+        finality_timeout: Duration::from_secs(60),
+        push_retries: 2,
+        push_wait_secs: Duration::from_secs(push_wait_secs),
+        manifest_push_wait_secs: Duration::from_secs(manifest_push_wait_secs),
+        discovery_timeout: INGEST_DISCOVERY_TIMEOUT,
+        fee_deposit,
+    };
+    let params = build_v2_ingest_params(&rpc, profile, chain_id_arg, fee_per_tx, defaults).await?;
+    let net = Arc::new(SumNet::new(net_config, keypair).await?);
+    let resolver = Arc::new(sum_node::ingest_v2::MapPeerResolver::new());
+    let pipeline =
+        sum_node::ingest_v2::IngestPipeline::new(rpc, net.clone(), resolver, seed, l1_addr, params);
+
+    let outcome = pipeline.publish_prepared(&dir).await;
+    if let Some(root) = outcome.merkle_root() {
+        println!("merkle_root: 0x{}", hex::encode(root));
+    }
+    match &outcome {
+        IngestOutcome::Activated {
+            register_tx_hash,
+            activate_tx_hash,
+            activate_height,
+            ..
+        } => {
+            info!(%register_tx_hash, %activate_tx_hash, activate_height, "PUBLISH activated file");
+            println!("lifecycle: Active");
+        }
+        IngestOutcome::ResumedActivated {
+            activate_tx_hash,
+            activate_height,
+            ..
+        } => {
+            info!(%activate_tx_hash, activate_height, "PUBLISH activated PENDING file");
+            println!("lifecycle: Active");
+        }
+        IngestOutcome::ActivatedOnChain { .. } => {
+            info!("PUBLISH: file already ACTIVE on chain; nothing sent");
+            println!("lifecycle: Active");
+        }
+        IngestOutcome::AbandonedOnChain { .. } => {
+            warn!("PUBLISH: file ABANDONED on chain (terminal)");
+            println!("lifecycle: Abandoned");
+        }
+        IngestOutcome::PendingNeedsAction {
+            failed_stage,
+            source,
+            ..
+        } => {
+            warn!(?failed_stage, source = ?source.as_ref().map(|e| format!("{e:#}")), "PUBLISH: still PENDING — run publish again");
+            println!("lifecycle: Pending");
+        }
+        IngestOutcome::RootMismatch {
+            expected, actual, ..
+        } => {
+            warn!(
+                expected = %hex::encode(expected),
+                actual = %hex::encode(actual),
+                "PUBLISH: root mismatch"
+            );
+        }
+        IngestOutcome::Failed { stage, source, .. } => {
+            warn!(?stage, registration = ?outcome.registration_tx(), "PUBLISH: failed: {source:#}");
+            eprintln!("publish: {source:#}");
         }
     }
     net.shutdown().await?;

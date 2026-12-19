@@ -20,7 +20,7 @@ use sum_net::{
     l1_address_from_base58,
 };
 use sum_types::rpc_types::{
-    AssignmentCoverageV2, BlockHeightInfo, LifecycleV2, NodeRecordInfo, VisibilityV2,
+    AccessEntryV2, AssignmentCoverageV2, BlockHeightInfo, LifecycleV2, NodeRecordInfo, VisibilityV2,
 };
 use sumchain_wire::Address;
 
@@ -29,6 +29,8 @@ use crate::assignment_attestor::AttestorRpc;
 use crate::ingest_v2::IngestParams;
 use crate::push_validator::V2RpcClient;
 use crate::tx_wait::TxStatusSource;
+
+mod private;
 
 const CHAIN_ID: u64 = 31337;
 const FEE: u128 = 1_000;
@@ -111,6 +113,10 @@ struct State {
     manifests: HashSet<[u8; 20]>,
     chunk_pushes: Vec<([u8; 20], u32)>,
     manifest_pushes: Vec<[u8; 20]>,
+    /// The bytes of each chunk pushed, by index (the same for every archive).
+    chunk_bytes: HashMap<u32, Vec<u8>>,
+    /// The manifest bytes each archive holds.
+    manifest_bytes: HashMap<[u8; 20], Vec<u8>>,
     coverage_reads: usize,
     trap: Option<Trap>,
 }
@@ -326,7 +332,7 @@ impl AttestorRpc for World {
                 chunk_count,
                 fee_deposit,
                 visibility,
-                ..
+                initial_access,
             } => {
                 let key = hex0x(merkle_root.as_bytes());
                 if s.files.contains_key(&key) {
@@ -346,7 +352,17 @@ impl AttestorRpc for World {
                         assignment_height: height,
                         visibility: VisibilityV2(*visibility),
                         lifecycle: LifecycleV2::PENDING,
-                        access_list: vec![],
+                        access_list: initial_access
+                            .iter()
+                            .map(|e| AccessEntryV2 {
+                                address: l1_address_base58(e.address.as_bytes()),
+                                encrypted_key_bundle: e
+                                    .encrypted_key_bundle
+                                    .as_ref()
+                                    .map(|b| hex0x(&b.0)),
+                                expires_at: e.expires_at,
+                            })
+                            .collect(),
                     };
                     s.files.insert(key, row);
                     Ok(())
@@ -450,7 +466,7 @@ impl V2IngestNet for World {
     async fn push_chunk_v2(
         &self,
         peer_id: PeerId,
-        _data: Vec<u8>,
+        data: Vec<u8>,
         merkle_root: [u8; 32],
         chunk_index: u32,
         _merkle_path: Vec<[u8; 32]>,
@@ -464,6 +480,7 @@ impl V2IngestNet for World {
             let mut s = self.state();
             s.chunk_pushes.push((archive, chunk_index));
             s.holdings.entry(archive).or_default().insert(chunk_index);
+            s.chunk_bytes.insert(chunk_index, data);
         }
         self.deliver(SumNetEvent::ShardReceivedV2 {
             peer_id,
@@ -487,7 +504,7 @@ impl V2IngestNet for World {
         &self,
         peer_id: PeerId,
         merkle_root: [u8; 32],
-        _manifest_bytes: Vec<u8>,
+        manifest_bytes: Vec<u8>,
     ) -> Result<()> {
         let n = self.state().manifest_pushes.len();
         if self.trip(Trap::ManifestPush(n)) {
@@ -498,6 +515,7 @@ impl V2IngestNet for World {
             let mut s = self.state();
             s.manifest_pushes.push(archive);
             s.manifests.insert(archive);
+            s.manifest_bytes.insert(archive, manifest_bytes);
         }
         self.deliver(SumNetEvent::ShardReceivedV2 {
             peer_id,
@@ -564,10 +582,12 @@ fn prepare(tmp: &tempfile::TempDir, salt: u8) -> PreparedPublic {
 }
 
 fn recorded(prepared: &PreparedPublic, kind: JournaledTx) -> RecordedTx {
-    let path = prepared
-        .dir()
-        .join(JOURNAL_DIR)
-        .join(format!("{}.json", kind.name()));
+    recorded_in(prepared.dir(), kind)
+}
+
+/// The record of `kind` in the prepared directory `dir`.
+fn recorded_in(dir: &Path, kind: JournaledTx) -> RecordedTx {
+    let path = dir.join(JOURNAL_DIR).join(format!("{}.json", kind.name()));
     serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
 }
 
@@ -617,24 +637,33 @@ struct AtKill {
     missing: BTreeSet<u32>,
 }
 
-/// Kill a publication at `trap`, publish again, check the result, and
-/// check that a third publication sends and pushes nothing.
+/// Kill a publication of a Public preparation at `trap`, publish again,
+/// check the result, and check that a third publication sends and pushes
+/// nothing.
 async fn kill_and_resume(
     trap: Trap,
 ) -> (
     Arc<World>,
-    PreparedPublic,
+    PathBuf,
     AtKill,
     IngestOutcome,
     tempfile::TempDir,
 ) {
-    let world = World::new();
     let tmp = tempfile::tempdir().unwrap();
-    let prepared = prepare(&tmp, 1);
-    let label = format!("{trap:?}");
+    let dir = prepare(&tmp, 1).dir().to_path_buf();
+    let (world, at_kill, outcome) = kill_and_resume_dir(trap, &dir).await;
+    (world, dir, at_kill, outcome, tmp)
+}
+
+/// [`kill_and_resume`] for the prepared directory `dir`, of either
+/// visibility.
+async fn kill_and_resume_dir(trap: Trap, dir: &Path) -> (Arc<World>, AtKill, IngestOutcome) {
+    let world = World::new();
+    let root = Prepared::open(dir).unwrap().merkle_root();
+    let label = format!("{trap:?} in {}", dir.display());
     assert!(
         matches!(
-            publish(&world, OWNER_SEED, prepared.dir(), Some(trap)).await,
+            publish(&world, OWNER_SEED, dir, Some(trap)).await,
             Run::Killed
         ),
         "{label}: the publication finished without reaching the trap"
@@ -650,7 +679,7 @@ async fn kill_and_resume(
         }
     };
 
-    let outcome = publish_done(&world, OWNER_SEED, prepared.dir()).await;
+    let outcome = publish_done(&world, OWNER_SEED, dir).await;
     assert!(
         matches!(
             outcome,
@@ -660,13 +689,13 @@ async fn kill_and_resume(
         ),
         "{label}: {outcome:?}"
     );
-    assert_published_once(&world, &prepared.merkle_root(), &label, 0);
+    assert_published_once(&world, &root, &label, 0);
 
     let (sends, pushes, manifests) = {
         let s = world.state();
         (s.sends.len(), s.chunk_pushes.len(), s.manifest_pushes.len())
     };
-    let again = publish_done(&world, OWNER_SEED, prepared.dir()).await;
+    let again = publish_done(&world, OWNER_SEED, dir).await;
     assert!(
         matches!(again, IngestOutcome::ActivatedOnChain { .. }),
         "{label}: {again:?}"
@@ -678,7 +707,7 @@ async fn kill_and_resume(
         "{label}: publishing a published directory sent or pushed something"
     );
     drop(s);
-    (world, prepared, at_kill, outcome, tmp)
+    (world, at_kill, outcome)
 }
 
 // ── Preparation ─────────────────────────────────────────────────────────────
@@ -813,7 +842,7 @@ fn preparation_refuses_empty_input_and_unsafe_names() {
 fn a_second_record_of_one_kind_is_refused() {
     let tmp = tempfile::tempdir().unwrap();
     let prepared = prepare(&tmp, 1);
-    let journal = PublishJournal::open(&prepared).unwrap();
+    let journal = PublishJournal::open(prepared.dir(), prepared.merkle_root()).unwrap();
     let rec = RecordedTx {
         kind: "register".into(),
         merkle_root: hex0x(&prepared.merkle_root()),

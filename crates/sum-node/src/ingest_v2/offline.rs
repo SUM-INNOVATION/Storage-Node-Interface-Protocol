@@ -1,19 +1,29 @@
-//! Offline preparation and restart-safe publication of Public files
-//! (SNIP #57, item 2).
+//! Offline preparation and restart-safe publication (SNIP #57, item 2).
 //!
 //! Publishing is split into two steps, which can run on different machines
 //! and at different times:
 //!
-//! 1. **Prepare** ([`PreparedPublic::create_from_file`],
-//!    [`PreparedPublic::create_from_bytes`], or `client::prepare_offline`).
-//!    No network and no key. The input is chunked and written to a new
-//!    directory: the payload, its manifest and a descriptor. The same input
-//!    (contents and file name) always gives byte-identical files and the
-//!    same merkle root, so a preparation can be checked by preparing again.
+//! 1. **Prepare.** No network and no secret key.
+//!    * Public files ([`PreparedPublic::create_from_file`],
+//!      [`PreparedPublic::create_from_bytes`], or `client::prepare_offline`):
+//!      the input is chunked and written to a new directory: the payload,
+//!      its manifest and a descriptor. The same input (contents and file
+//!      name) always gives byte-identical files and the same merkle root,
+//!      so a preparation can be checked by preparing again.
+//!    * Private files ([`PreparedPrivate::create_from_file`],
+//!      [`PreparedPrivate::create_from_bytes`], or
+//!      `client::prepare_offline_private`): the input is encrypted under a
+//!      fresh file key (`K_file`) during preparation. The directory keeps
+//!      the ciphertext, the encrypted manifest and `K_file` wrapped to the
+//!      owner and to each recipient (the same 80-byte bundles the
+//!      registration carries); `K_file` itself is discarded (zeroized) and
+//!      never written. Only public keys are needed. No plaintext is
+//!      written.
 //! 2. **Publish** ([`IngestPipeline::publish_prepared`]). Online, with the
 //!    owner key. The directory is checked again, then the file is
 //!    registered, pushed and activated, starting from what the chain
-//!    already holds.
+//!    already holds. Every transaction is signed at this point, with the
+//!    nonce the chain assigns then.
 //!
 //! ## Restart safety
 //!
@@ -42,10 +52,7 @@
 //! two publications of one directory at once cannot both record, and send,
 //! a registration.
 //!
-//! Private files and signing at preparation time are not covered: each
-//! needs a design choice first (where the file key and the ciphertext live
-//! between the two steps; when the chain nonce is assigned). The guide is
-//! `docs/client/offline.md`.
+//! The guide is `docs/client/offline.md`.
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -64,15 +71,21 @@ use sumchain_wire::transaction::{SignedTransaction, TxInner, TxPayload};
 use tracing::{info, warn};
 
 use super::{
-    IngestOutcome, IngestPipeline, IngestStage, PeerResolver, RegistrationTx, SuggestedAction,
-    V2IngestNet, V2IngestRpc, eligible_archive_addresses, sent_registration_error,
+    IngestOutcome, IngestPipeline, IngestStage, PeerResolver, PreparedPrivateUpload, PrivateUpload,
+    RegistrationTx, ResumeSource, SuggestedAction, V2IngestNet, V2IngestRpc,
+    eligible_archive_addresses, sent_registration_error,
 };
 use crate::client::check_file_name;
 use crate::tx_wait::{TxWaitError, wait_for_finalized};
 
-/// The `format` field of a prepared directory's `prepared.json`.
+mod private;
+
+pub use private::{PREPARED_PRIVATE_FORMAT, PreparedPrivate};
+
+/// The `format` field of a prepared Public directory's `prepared.json`.
 pub const PREPARED_FORMAT: &str = "sum-node/prepared-public";
-/// The `version` field of `prepared.json` this build writes and reads.
+/// The `version` field of `prepared.json` this build writes and reads, for
+/// both formats.
 pub const PREPARED_VERSION: u32 = 1;
 
 const DESCRIPTOR_FILE: &str = "prepared.json";
@@ -156,11 +169,7 @@ impl PreparedPublic {
     /// copy is chunked, so a later change to `src` does not affect the
     /// preparation. See [`Self::create_from_bytes`] for `dir`.
     pub fn create_from_file(src: &Path, dir: &Path) -> Result<Self> {
-        let file_name = src
-            .file_name()
-            .and_then(OsStr::to_str)
-            .ok_or_else(|| anyhow!("prepare: {} has no UTF-8 file name", src.display()))?;
-        check_file_name(file_name).context("prepare")?;
+        let file_name = utf8_file_name(src)?;
         Self::create(dir, file_name, |payload| {
             let mut input = File::open(src)?;
             write_new_file(payload, |f| io::copy(&mut input, f).map(drop))
@@ -172,10 +181,7 @@ impl PreparedPublic {
         file_name: &str,
         write_payload: impl FnOnce(&Path) -> io::Result<()>,
     ) -> Result<Self> {
-        let parent = match dir.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p,
-            _ => Path::new("."),
-        };
+        let parent = parent_of(dir);
         let staging = private_tempdir_in(parent, ".sum-prepare-").with_context(|| {
             format!(
                 "prepare: create a staging directory in {}",
@@ -224,17 +230,7 @@ impl PreparedPublic {
             }
             return Ok(existing);
         }
-        // On Unix, `rename` replaces an empty directory at `dir`.
-        fs::rename(staging.path(), dir).with_context(|| {
-            format!(
-                "prepare: move {} into place at {}",
-                staging.path().display(),
-                dir.display()
-            )
-        })?;
-        // The staging name no longer exists; keep `TempDir` from removing it.
-        let _ = staging.keep();
-        sync_dir(parent)?;
+        move_into_place(staging, dir)?;
         Self::open(dir)
     }
 
@@ -269,7 +265,8 @@ impl PreparedPublic {
         }
         if descriptor.visibility != "public" {
             bail!(
-                "prepared directory {}: visibility {:?}; only \"public\" is supported",
+                "prepared directory {}: visibility {:?}; a {PREPARED_FORMAT:?} directory is \
+                 \"public\"",
                 dir.display(),
                 descriptor.visibility
             );
@@ -334,6 +331,59 @@ impl PreparedPublic {
     }
 }
 
+/// A prepared directory of either visibility, told apart by the `format`
+/// of its `prepared.json`.
+#[derive(Debug)]
+pub enum Prepared {
+    /// A Public preparation.
+    Public(PreparedPublic),
+    /// A Private preparation.
+    Private(Box<PreparedPrivate>),
+}
+
+impl Prepared {
+    /// Open and check the prepared directory `dir`
+    /// ([`PreparedPublic::open`] or [`PreparedPrivate::open`], by format).
+    pub fn open(dir: &Path) -> Result<Self> {
+        #[derive(Deserialize)]
+        struct FormatOnly {
+            format: String,
+        }
+        let path = dir.join(DESCRIPTOR_FILE);
+        let bytes = fs::read(&path)
+            .with_context(|| format!("prepared directory: read {}", path.display()))?;
+        let FormatOnly { format } = serde_json::from_slice(&bytes)
+            .with_context(|| format!("prepared directory: parse {}", path.display()))?;
+        match format.as_str() {
+            PREPARED_FORMAT => PreparedPublic::open(dir).map(Self::Public),
+            PREPARED_PRIVATE_FORMAT => {
+                PreparedPrivate::open(dir).map(|p| Self::Private(Box::new(p)))
+            }
+            other => bail!(
+                "prepared directory {}: format {other:?}, expected {PREPARED_FORMAT:?} or \
+                 {PREPARED_PRIVATE_FORMAT:?}",
+                dir.display()
+            ),
+        }
+    }
+
+    /// The directory.
+    pub fn dir(&self) -> &Path {
+        match self {
+            Self::Public(p) => p.dir(),
+            Self::Private(p) => p.dir(),
+        }
+    }
+
+    /// The file's merkle root (for a Private file, of its ciphertext).
+    pub fn merkle_root(&self) -> [u8; 32] {
+        match self {
+            Self::Public(p) => p.merkle_root(),
+            Self::Private(p) => p.merkle_root(),
+        }
+    }
+}
+
 fn manifest_cbor(manifest: &DataManifest) -> Result<Vec<u8>> {
     // The encoding `s3_push_manifest` sends for a Public file.
     let mut bytes = Vec::new();
@@ -343,6 +393,17 @@ fn manifest_cbor(manifest: &DataManifest) -> Result<Vec<u8>> {
 
 fn hex0x(bytes: &[u8]) -> String {
     format!("0x{}", hex::encode(bytes))
+}
+
+/// Decode `0x`-prefixed hex of exactly `N` bytes.
+fn parse_hex0x<const N: usize>(s: &str, what: &str) -> Result<[u8; N]> {
+    let digits = s
+        .strip_prefix("0x")
+        .ok_or_else(|| anyhow!("{what}: {s:?} does not start with 0x"))?;
+    let bytes = hex::decode(digits).with_context(|| format!("{what}: {s:?} is not hex"))?;
+    bytes
+        .try_into()
+        .map_err(|b: Vec<u8>| anyhow!("{what}: {} bytes, expected {N}", b.len()))
 }
 
 // ── Journal ─────────────────────────────────────────────────────────────────
@@ -388,16 +449,15 @@ pub(crate) struct PublishJournal {
 }
 
 impl PublishJournal {
-    pub(crate) fn open(prepared: &PreparedPublic) -> Result<Self> {
-        let dir = prepared.dir().join(JOURNAL_DIR);
+    /// The journal of the prepared directory `prepared_dir`, whose file has
+    /// root `merkle_root`. Creates `journal/` if it is missing.
+    pub(crate) fn open(prepared_dir: &Path, merkle_root: [u8; 32]) -> Result<Self> {
+        let dir = prepared_dir.join(JOURNAL_DIR);
         if !dir.is_dir() {
             create_private_dir(&dir)?;
-            sync_dir(prepared.dir())?;
+            sync_dir(prepared_dir)?;
         }
-        Ok(Self {
-            dir,
-            merkle_root: prepared.merkle_root(),
-        })
+        Ok(Self { dir, merkle_root })
     }
 
     pub(crate) fn merkle_root(&self) -> [u8; 32] {
@@ -531,53 +591,59 @@ where
     N: V2IngestNet + 'static,
     P: PeerResolver + 'static,
 {
-    /// Publish the prepared directory `dir` (see the
-    /// [module docs](crate::ingest_v2::offline)):
-    /// check it, read the chain, and register, push and activate the file
-    /// from where the chain stands. Call it again, on the same directory,
-    /// after any failure or interruption; it never signs a transaction
-    /// that could duplicate one already sent.
+    /// Publish the prepared directory `dir`, Public or Private (see the
+    /// [module docs](crate::ingest_v2::offline)): check it, read the chain,
+    /// and register, push and activate the file from where the chain
+    /// stands. Call it again, on the same directory, after any failure or
+    /// interruption; it never signs a transaction that could duplicate one
+    /// already sent.
     ///
-    /// * The root is not on chain: [`Self::run`] on the payload, with
-    ///   every transaction recorded in the journal before it is broadcast.
+    /// * The root is not on chain: [`Self::run`] on the payload (Public),
+    ///   or the Private stages on the stored ciphertext, with every
+    ///   transaction recorded in the journal before it is broadcast.
     ///   [`IngestOutcome::Activated`] on success.
-    /// * The root is Pending, registered by this account:
-    ///   [`Self::resume`], with the activation recorded first. Only the
-    ///   chunks the chain reports missing are pushed. If the chain reports
-    ///   every chunk covered, the manifest is pushed again first, because
-    ///   resume skips that step and an earlier call may have stopped
-    ///   before it. [`IngestOutcome::ResumedActivated`] on success.
+    /// * The root is Pending, registered by this account, with the
+    ///   preparation's visibility: [`Self::resume`], with the activation
+    ///   recorded first. Only the chunks the chain reports missing are
+    ///   pushed. If the chain reports every chunk covered, the manifest is
+    ///   pushed again first, because resume skips that step and an earlier
+    ///   call may have stopped before it.
+    ///   [`IngestOutcome::ResumedActivated`] on success.
     /// * The root is Active: [`IngestOutcome::ActivatedOnChain`], with
     ///   nothing sent.
-    /// * The root is registered by another account, or is Private:
-    ///   [`IngestOutcome::Failed`], with nothing sent.
+    /// * The root is registered by another account, or with the other
+    ///   visibility: [`IngestOutcome::Failed`], with nothing sent.
+    ///
+    /// A Private directory is published only by its owner: this account's
+    /// key must open the owner's key bundle, and the descriptor must carry
+    /// the seal made under that key, before anything is read or sent. The
+    /// file key is unwrapped in memory to check the preparation and is
+    /// zeroized; it is never written.
     pub async fn publish_prepared(&self, dir: &Path) -> IngestOutcome {
-        let failed =
-            |manifest: Option<DataManifest>, source: anyhow::Error| IngestOutcome::Failed {
-                stage: IngestStage::Register,
-                manifest,
-                source,
-            };
-        let prepared = match PreparedPublic::open(dir) {
-            Ok(p) => p,
-            Err(e) => return failed(None, e.context("publish: nothing was sent")),
-        };
-        let journal = match PublishJournal::open(&prepared) {
+        match Prepared::open(dir) {
+            Ok(Prepared::Public(p)) => self.publish_public(p).await,
+            Ok(Prepared::Private(p)) => self.publish_private(*p).await,
+            Err(e) => publish_failed(None, e.context("publish: nothing was sent")),
+        }
+    }
+
+    async fn publish_public(&self, prepared: PreparedPublic) -> IngestOutcome {
+        let root = prepared.merkle_root();
+        let journal = match PublishJournal::open(prepared.dir(), root) {
             Ok(j) => j,
             Err(e) => {
-                return failed(
+                return publish_failed(
                     Some(prepared.manifest().clone()),
                     e.context("publish: nothing was sent"),
                 );
             }
         };
-        let root = prepared.merkle_root();
         let root_hex = hex0x(&root);
         let payload = prepared.payload_path();
         let info = match self.rpc.storage_get_file_info_v2(&root_hex).await {
             Ok(info) => info,
             Err(e) => {
-                return failed(
+                return publish_failed(
                     Some(prepared.manifest().clone()),
                     e.context(format!(
                         "publish: storage_getFileInfoV2({root_hex}) failed; nothing was sent"
@@ -588,46 +654,138 @@ where
         let Some(info) = info else {
             return self.run_with(&payload, Some(&journal)).await;
         };
-        if info.owner != self.my_addr_base58 {
-            return failed(
-                Some(prepared.manifest().clone()),
-                anyhow!(
-                    "publish: {root_hex} is registered on chain by {}, not by this account ({}). \
-                     Nothing was sent.",
-                    info.owner,
-                    self.my_addr_base58
-                ),
-            );
-        }
-        if !info.visibility.is_public() {
-            return failed(
-                Some(prepared.manifest().clone()),
-                anyhow!(
-                    "publish: {root_hex} is registered on chain as Private, but this is a Public \
-                     preparation. Nothing was sent."
-                ),
-            );
+        if let Err(e) = self.check_row(&info, &root_hex, false) {
+            return publish_failed(Some(prepared.manifest().clone()), e);
         }
         if info.lifecycle.is_pending()
-            && let Err(outcome) = self.push_manifest_if_covered(&prepared, &info).await
+            && let Err(outcome) = self
+                .push_manifest_if_covered(prepared.manifest(), None, &info)
+                .await
         {
             return *outcome;
         }
-        self.resume_with(root, &payload, Some(&journal)).await
+        self.resume_with(root, ResumeSource::File(&payload), Some(&journal))
+            .await
+    }
+
+    async fn publish_private(&self, prepared: PreparedPrivate) -> IngestOutcome {
+        let root = prepared.merkle_root();
+        let root_hex = hex0x(&root);
+        // Owner, seal and manifest first: a directory this account cannot
+        // open, or one changed after preparation, sends nothing.
+        let unsealed = match prepared.unseal(&self.signing_key_seed, self.my_addr) {
+            Ok(u) => u,
+            Err(e) => return publish_failed(None, e.context("publish: nothing was sent")),
+        };
+        let journal = match PublishJournal::open(prepared.dir(), root) {
+            Ok(j) => j,
+            Err(e) => {
+                return publish_failed(
+                    Some(unsealed.manifest),
+                    e.context("publish: nothing was sent"),
+                );
+            }
+        };
+        let info = match self.rpc.storage_get_file_info_v2(&root_hex).await {
+            Ok(info) => info,
+            Err(e) => {
+                return publish_failed(
+                    Some(unsealed.manifest),
+                    e.context(format!(
+                        "publish: storage_getFileInfoV2({root_hex}) failed; nothing was sent"
+                    )),
+                );
+            }
+        };
+        let Some(info) = info else {
+            if let Err(e) = self.private_preflight().await {
+                return publish_failed(Some(unsealed.manifest), e);
+            }
+            return self
+                .run_private_upload(
+                    PrivateUpload {
+                        manifest: unsealed.manifest,
+                        ciphertext: &unsealed.ciphertext,
+                        encrypted_manifest_bytes: unsealed.encrypted_manifest_bytes,
+                        initial_access: unsealed.initial_access,
+                        stored_size_bytes: unsealed.stored_size_bytes,
+                    },
+                    Some(&journal),
+                )
+                .await;
+        };
+        if let Err(e) = self.check_row(&info, &root_hex, true) {
+            return publish_failed(Some(unsealed.manifest), e);
+        }
+        if info.lifecycle.is_pending()
+            && let Err(outcome) = self
+                .push_manifest_if_covered(
+                    &unsealed.manifest,
+                    Some(&unsealed.encrypted_manifest_bytes),
+                    &info,
+                )
+                .await
+        {
+            return *outcome;
+        }
+        let upload = PreparedPrivateUpload {
+            manifest: unsealed.manifest,
+            ciphertext: unsealed.ciphertext,
+            encrypted_manifest_bytes: unsealed.encrypted_manifest_bytes,
+        };
+        self.resume_with(root, ResumeSource::PreparedPrivate(upload), Some(&journal))
+            .await
+    }
+
+    /// The checks [`Self::run_private`] makes before encrypting, made
+    /// before a prepared Private file is registered: R is not 0, and V2 is
+    /// enabled at the finalized height.
+    async fn private_preflight(&self) -> Result<()> {
+        if self.params.assignment_replication_factor == 0 {
+            bail!(
+                "publish: assignment_replication_factor is 0; refusing to register a file with \
+                 no assignment targets. Nothing was sent."
+            );
+        }
+        self.check_v2_enabled().await.map(drop)
+    }
+
+    /// A chain row for the root is usable only if this account registered
+    /// it, with the preparation's visibility.
+    fn check_row(&self, info: &StorageFileInfoV2, root_hex: &str, private: bool) -> Result<()> {
+        if info.owner != self.my_addr_base58 {
+            bail!(
+                "publish: {root_hex} is registered on chain by {}, not by this account ({}). \
+                 Nothing was sent.",
+                info.owner,
+                self.my_addr_base58
+            );
+        }
+        let (row, prepared) = match private {
+            false => ("Private", "Public"),
+            true => ("Public", "Private"),
+        };
+        if info.visibility.is_private() != private {
+            bail!(
+                "publish: {root_hex} is registered on chain as {row}, but this is a {prepared} \
+                 preparation. Nothing was sent."
+            );
+        }
+        Ok(())
     }
 
     /// For a Pending file the chain reports fully covered, push the
-    /// manifest to every assigned archive before [`Self::resume`], which
-    /// goes straight to activation in that case. Archives accept a manifest
-    /// they already hold. Any other coverage answer is left to resume,
-    /// which reports it.
+    /// manifest (`override_bytes`, or `manifest` as CBOR) to every assigned
+    /// archive before [`Self::resume`], which goes straight to activation
+    /// in that case. Archives accept a manifest they already hold. Any
+    /// other coverage answer is left to resume, which reports it.
     async fn push_manifest_if_covered(
         &self,
-        prepared: &PreparedPublic,
+        manifest: &DataManifest,
+        override_bytes: Option<&[u8]>,
         info: &StorageFileInfoV2,
     ) -> Result<(), Box<IngestOutcome>> {
-        let root = prepared.merkle_root();
-        let manifest = prepared.manifest();
+        let root = manifest.merkle_root;
         let coverage = match self
             .rpc
             .storage_get_assignment_coverage_v2(&hex0x(&root), None, None)
@@ -673,7 +831,7 @@ where
             archives = assigned.len(),
             "publish: chain reports full coverage; pushing the manifest before activation"
         );
-        self.s3_push_manifest(manifest, &assigned, None)
+        self.s3_push_manifest(manifest, &assigned, override_bytes.map(<[u8]>::to_vec))
             .await
             .map_err(needs_action)
     }
@@ -880,7 +1038,51 @@ where
     }
 }
 
+/// [`IngestOutcome::Failed`] at registration: nothing was registered by
+/// this call.
+fn publish_failed(manifest: Option<DataManifest>, source: anyhow::Error) -> IngestOutcome {
+    IngestOutcome::Failed {
+        stage: IngestStage::Register,
+        manifest,
+        source,
+    }
+}
+
 // ── Files ───────────────────────────────────────────────────────────────────
+
+/// The UTF-8 file name of `src`, checked to be one safe path component.
+fn utf8_file_name(src: &Path) -> Result<&str> {
+    let file_name = src
+        .file_name()
+        .and_then(OsStr::to_str)
+        .ok_or_else(|| anyhow!("prepare: {} has no UTF-8 file name", src.display()))?;
+    check_file_name(file_name).context("prepare")?;
+    Ok(file_name)
+}
+
+/// The directory a prepared directory is staged in: its parent.
+fn parent_of(dir: &Path) -> &Path {
+    match dir.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    }
+}
+
+/// Rename the complete, synced staging directory to `dir` (which must not
+/// exist or be empty: on Unix, `rename` replaces an empty directory), then
+/// sync the parent.
+fn move_into_place(staging: tempfile::TempDir, dir: &Path) -> Result<()> {
+    fs::rename(staging.path(), dir).with_context(|| {
+        format!(
+            "prepare: move {} into place at {}",
+            staging.path().display(),
+            dir.display()
+        )
+    })?;
+    // The staging name no longer exists; keep `TempDir` from removing it.
+    let _ = staging.keep();
+    sync_dir(parent_of(dir))
+}
 
 /// A new temporary directory in `parent` that, on Unix, only the current
 /// user can open (mode 0700).
@@ -907,9 +1109,8 @@ fn create_private_dir(path: &Path) -> Result<()> {
         .with_context(|| format!("create {}", path.display()))
 }
 
-/// Create `path` (which must not exist; mode 0600 on Unix), fill it with
-/// `write`, and sync it.
-fn write_new_file(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+/// Create `path`, which must not exist, for writing; mode 0600 on Unix.
+fn create_new_private_file(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -917,7 +1118,13 @@ fn write_new_file(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) 
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(path)?;
+    options.open(path)
+}
+
+/// Create `path` (which must not exist; mode 0600 on Unix), fill it with
+/// `write`, and sync it.
+fn write_new_file(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+    let mut file = create_new_private_file(path)?;
     write(&mut file)?;
     file.sync_all()
 }

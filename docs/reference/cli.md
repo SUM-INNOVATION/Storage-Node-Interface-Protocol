@@ -170,6 +170,57 @@ Before this change `resume` exited 0 on every outcome; scripts that
 treated exit 0 as "resume ran" must now check for `0` (Active) or `3`
 (still Pending).
 
+### sum-node prepare-offline
+
+Prepare a file for publishing later with `publish`, with no network and
+no transaction (SNIP #57; guide: [`docs/client/offline.md`](../client/offline.md)).
+
+| Flag | Default | Purpose |
+|---|---|---|
+| `<path>` | — | (positional) The file to prepare. |
+| `--out` | — | The directory to write. It must not exist or be empty (Public: or hold this same preparation). |
+| `--visibility` | `public` | `public` or `private`. |
+| `--owner` | — | Private: the owner, `<base58 L1 address>:<X25519 public key, 64 hex>`. Without it, the owner is the `--key-file` account, of which only the public keys are used. |
+| `--recipient` | — | Private, repeatable: `<base58 L1 address>:<X25519 public key, 64 hex>` or `<address>:<key>:<expires_at_height>`. Taken as given, with no chain lookup. |
+
+- **Public:** a copy of the file is chunked into `--out`. The same file
+  (contents and name) always gives the same directory and merkle root.
+- **Private:** the file is encrypted under a fresh file key. `--out`
+  keeps the ciphertext, the encrypted manifest and the file key wrapped
+  to the owner and to each recipient; the file key and the plaintext are
+  never written. A Private preparation is never reused for new input.
+
+stdout: `merkle_root:`, `visibility:`, `owner:` (Private) and
+`prepared:`. Exit `0` prepared; `1` any error, with no `--out` left
+behind (an interrupted run leaves at most a `.sum-prepare-*` staging
+directory beside it, mode 0700).
+
+### sum-node publish
+
+Publish a directory written by `prepare-offline`, Public or Private,
+with `--key-file` (the owner's key for a Private one): register, push
+and activate the file from where the chain stands. Each transaction is
+signed now, with the nonce the chain assigns, and recorded in the
+directory's journal before it is sent. Run it again on the same
+directory after any failure or interruption: it never signs a
+transaction while an earlier one could still execute, so no fee is
+charged twice and nothing is registered twice.
+
+| Flag | Default | Purpose |
+|---|---|---|
+| `<dir>` | — | (positional) The prepared directory. |
+| `--push-wait-secs` | `120` | Chunk-push wall-clock timeout. |
+| `--manifest-push-wait-secs` | `60` | Manifest-push wall-clock timeout. |
+| `--activation-wait-secs` | `300` | Coverage-poll wall-clock timeout before activation. |
+| `--fee-deposit` | `0` | Koppa base units locked in the file's fee pool at registration (`SUM_FEE_DEPOSIT`), as for `ingest-v2`. |
+
+| Exit | Outcome | stdout |
+|---|---|---|
+| `0` | The file is `Active` (activated now, or already `Active`; then nothing is sent) | `merkle_root:`, `lifecycle: Active` |
+| `3` | Still `Pending`: run `publish` again | `merkle_root:`, `lifecycle: Pending` |
+| `4` | `Abandoned` on chain | `merkle_root:`, `lifecycle: Abandoned` |
+| `1` | An error, including a recorded transaction that failed or is not yet confirmed: run `publish` again | `merkle_root:` when known; the error on stderr |
+
 ### sum-node repush
 
 Re-push every chunk of a registered V2 file, and its manifest, to the

@@ -15,13 +15,17 @@
 //!   file by merkle root, routed by the chain's V2 row exactly as
 //!   `sum-node download` routes it, and return a [`Downloaded`] report that
 //!   carries the manifest.
-//! * **Prepare offline, publish later** (Public files). [`prepare_offline`]
-//!   chunks the input into a directory without a network or a key, and
-//!   always gives the same bytes and merkle root for the same input.
-//!   [`IngestPipeline::publish_prepared`] publishes that directory later.
-//!   It is restart-safe: after any interruption, the same call resumes from
-//!   the chain's state and the directory's journal, without sending a
-//!   transaction twice. The guide is `docs/client/offline.md`.
+//! * **Prepare offline, publish later.** [`prepare_offline`] chunks a
+//!   Public input into a directory without a network or a key, and always
+//!   gives the same bytes and merkle root for the same input.
+//!   [`prepare_offline_private`] encrypts a Private input into a directory
+//!   with only public keys: the ciphertext, the encrypted manifest and the
+//!   file key wrapped to each reader; the file key itself is never written.
+//!   [`IngestPipeline::publish_prepared`] publishes either directory later,
+//!   signing each transaction then. It is restart-safe: after any
+//!   interruption, the same call resumes from the chain's state and the
+//!   directory's journal, without sending a transaction twice. The guide
+//!   is `docs/client/offline.md`.
 //!
 //! Byte-slice ingest and byte download are staged through a temporary file,
 //! because the pipeline memory-maps its input and the download orchestrators
@@ -90,7 +94,10 @@ use crate::runtime_params::RuntimeChainParams;
 
 pub use crate::download::DownloadResult;
 pub use crate::download_route::DownloadPath;
-pub use crate::ingest_v2::offline::{PREPARED_FORMAT, PREPARED_VERSION, PreparedPublic};
+pub use crate::ingest_v2::offline::{
+    PREPARED_FORMAT, PREPARED_PRIVATE_FORMAT, PREPARED_VERSION, Prepared, PreparedPrivate,
+    PreparedPublic,
+};
 pub use crate::ingest_v2::{
     IngestExitStatus, IngestOutcome, IngestParams, IngestParamsDefaults, IngestPipeline,
     IngestStage, MapPeerResolver, PrivateIngestSpec, PrivateRecipient, RegistrationTx, RootOnChain,
@@ -209,6 +216,31 @@ pub fn prepare_offline(input: IngestInput<'_>, dir: &Path) -> Result<PreparedPub
         IngestInput::Path(path) => PreparedPublic::create_from_file(path, dir),
         IngestInput::Bytes { file_name, data } => {
             PreparedPublic::create_from_bytes(file_name, data, dir)
+        }
+    }
+}
+
+/// Prepare a Private file for publishing later: encrypt `input` under a
+/// fresh file key into the new directory `dir`, for `spec`'s owner and
+/// recipients, with no network and no secret key. Publish it with
+/// [`IngestPipeline::publish_prepared`], using the owner's key.
+///
+/// The directory holds the ciphertext, the encrypted manifest and the file
+/// key wrapped to the owner and to each recipient; the file key itself is
+/// zeroized and never written, and no plaintext is written (`Bytes` input
+/// is encrypted from memory; a `Path` input is read in place). The merkle
+/// root is that of the ciphertext, so it differs on every preparation.
+/// `dir` must not exist or be an empty directory. Empty input is refused.
+/// See [`PreparedPrivate`].
+pub fn prepare_offline_private(
+    input: IngestInput<'_>,
+    spec: &PrivateIngestSpec,
+    dir: &Path,
+) -> Result<PreparedPrivate> {
+    match input {
+        IngestInput::Path(path) => PreparedPrivate::create_from_file(path, spec, dir),
+        IngestInput::Bytes { file_name, data } => {
+            PreparedPrivate::create_from_bytes(file_name, data, spec, dir)
         }
     }
 }
