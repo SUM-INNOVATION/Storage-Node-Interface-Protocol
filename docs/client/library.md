@@ -10,7 +10,8 @@ unchanged.
 
 The CLI walkthrough is in
 [`upload-and-download.md`](upload-and-download.md). Preparing a Public
-file offline and publishing it later is in [`offline.md`](offline.md).
+or Private file offline and publishing it later is in
+[`offline.md`](offline.md).
 Rustdoc on every
 item: `cargo doc -p sum-node --open`, module `client`.
 
@@ -177,9 +178,9 @@ functions start their own node per call.
 
 ## Not covered
 
-- Preparing a Private file offline, and signing at preparation time
-  (SNIP #57 item 2). Public files can be prepared offline and published
-  later, resumable across restarts: see [`offline.md`](offline.md).
+- Signing at preparation time. Files of both visibilities can be
+  prepared offline and published later, resumable across restarts, with
+  every transaction signed at publication: see [`offline.md`](offline.md).
 - Several files in one registration (SNIP #57 item 3). Every file costs one
   `RegisterFilePendingV2` and one `ActivateFileV2`, each waiting for
   finality. To batch small files, pack them into one file before the
