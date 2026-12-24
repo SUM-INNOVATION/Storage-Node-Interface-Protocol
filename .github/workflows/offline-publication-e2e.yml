@@ -1,0 +1,90 @@
+# Offline preparation and publication E2E (SNIP #57; scenarios 14-17 of
+# the local-mirror suite, `offline_publication::`) on a fresh GitHub-hosted
+# runner.
+#
+# It runs the same scripts/local-mirror-e2e.sh as the release workflow, on
+# the same synthetic sum-chain devnet (chain id 1337 at SUMCHAIN_COMMIT;
+# throwaway keys generated on the runner, never committed, printed or
+# uploaded), with SNIP_E2E_FILTER set so that only the scenarios matching
+# it run: Public and Private publication killed before and after
+# broadcast, restarted in a new process, with the owner's fees and nonce
+# checked on chain, Private download and decryption by the owner and a
+# recipient, and the audited recovery of a record whose nonce another
+# transaction used. The devnet is torn down at the end. Read-only token, no
+# secrets, no production endpoint or peer.
+#
+# Triggers: a pull request to main touching the listed files (whatever its
+# branch name), or a manual dispatch with an optional filter. It is not a
+# required check. The release workflow (release/ branches) is unchanged and
+# runs these scenarios as part of the whole suite.
+#
+# All third-party actions are pinned to the full commit SHAs the other
+# workflows already use.
+
+name: offline publication E2E
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'crates/sum-node/src/ingest_v2/offline.rs'
+      - 'crates/sum-node/src/ingest_v2/offline/**'
+      - 'crates/sum-node/tests/e2e_mirror.rs'
+      - 'scripts/local-mirror-e2e.sh'
+      - '.github/workflows/offline-publication-e2e.yml'
+  workflow_dispatch:
+    inputs:
+      filter:
+        description: 'Local-mirror scenarios to run: names containing this'
+        required: false
+        default: 'offline_publication::'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: offline-publication-e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  SUMCHAIN_COMMIT: d8130ead3b77f38eff6eeb82b4e68bb1aca8e3b2
+
+jobs:
+  offline-publication-e2e:
+    name: offline publication E2E (synthetic sum-chain devnet)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: Checkout SNIP
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Checkout sum-chain at SUMCHAIN_COMMIT
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          repository: SUM-INNOVATION/sum-chain
+          ref: ${{ env.SUMCHAIN_COMMIT }}
+          path: sum-chain
+          persist-credentials: false
+
+      - name: Install Rust toolchain (stable)
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9  # v1
+        with:
+          toolchain: stable
+
+      - name: Restore cargo cache
+        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4  # v2.9.1
+
+      - name: Toolchain versions
+        run: |
+          docker version
+          docker compose version
+          cargo --version
+          python3 --version
+
+      - name: Local-mirror E2E, offline publication scenarios
+        env:
+          SUMCHAIN_DIR: ${{ github.workspace }}/sum-chain
+          SNIP_E2E_FILTER: ${{ inputs.filter || 'offline_publication::' }}
+        run: scripts/local-mirror-e2e.sh

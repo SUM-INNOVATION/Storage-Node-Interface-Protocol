@@ -18,6 +18,7 @@ FILES="Cargo.lock rust-toolchain.toml .cargo/audit.toml
 .github/workflows/aarch64-musl.yml
 .github/workflows/platform-validation.yml
 .github/workflows/reassignment-refetch-e2e.yml
+.github/workflows/offline-publication-e2e.yml
 .github/workflows/release-local-mirror-e2e.yml
 .github/workflows/route-cut-e2e.yml
 Makefile

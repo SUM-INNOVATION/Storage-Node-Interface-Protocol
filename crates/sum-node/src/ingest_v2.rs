@@ -852,6 +852,20 @@ pub trait V2IngestRpc: AttestorRpc + V2RpcClient + Send + Sync {
     async fn v1_root_registered(&self, _merkle_root_hex: &str) -> Result<bool> {
         anyhow::bail!("this RPC client has no V1 file lookup (storage_getAccessList)")
     }
+
+    /// `get_transaction`: the transaction with this hash from the chain's
+    /// store or the node's mempool; `Ok(None)` if the node has neither.
+    ///
+    /// Read only by the journal recovery
+    /// ([`IngestPipeline::recover_prepared`]), to check a witness
+    /// transaction. The provided default fails, so an implementation that
+    /// does not supply it gets a refusal from that call, never a witness.
+    async fn get_transaction_info(
+        &self,
+        _tx_hash: &str,
+    ) -> Result<Option<sum_types::rpc_types::TransactionInfoV2>> {
+        anyhow::bail!("this RPC client has no transaction lookup (get_transaction)")
+    }
 }
 
 /// Outbound V2 network operations the pipeline needs. Production impl
@@ -910,6 +924,13 @@ impl V2IngestRpc for crate::rpc_client::L1RpcClient {
     async fn v1_root_registered(&self, merkle_root_hex: &str) -> Result<bool> {
         let row = crate::rpc_client::L1RpcClient::get_access_list(self, merkle_root_hex).await?;
         Ok(row.is_some())
+    }
+
+    async fn get_transaction_info(
+        &self,
+        tx_hash: &str,
+    ) -> Result<Option<sum_types::rpc_types::TransactionInfoV2>> {
+        crate::rpc_client::L1RpcClient::get_transaction(self, tx_hash).await
     }
 }
 
@@ -1107,6 +1128,55 @@ struct PrivateEncrypted {
     stored_size_bytes: u64,
 }
 
+/// What the Private S1–S6 stages ([`IngestPipeline::run_private_upload`])
+/// take: the fields of [`PrivateEncrypted`], with the ciphertext borrowed
+/// from whoever keeps it (a tempfile for an ingest, the prepared
+/// directory for a publication). No `K_file`.
+pub(crate) struct PrivateUpload<'a> {
+    /// Plaintext-side manifest (see [`PrivateEncrypted::manifest`]).
+    pub manifest: DataManifest,
+    /// The contiguous ciphertext, at the manifest's offsets.
+    pub ciphertext: &'a memmap2::Mmap,
+    /// The encrypted manifest S3 pushes.
+    pub encrypted_manifest_bytes: Vec<u8>,
+    /// Owner first, then each recipient.
+    pub initial_access: Vec<AccessEntryV2Mirror>,
+    /// Total ciphertext length.
+    pub stored_size_bytes: u64,
+}
+
+/// A prepared Private upload that owns its ciphertext mapping: what a
+/// prepared Private directory gives [`IngestPipeline::resume_with`].
+pub(crate) struct PreparedPrivateUpload {
+    /// Plaintext-side manifest (see [`PrivateEncrypted::manifest`]).
+    pub manifest: DataManifest,
+    /// The contiguous ciphertext, at the manifest's offsets.
+    pub ciphertext: memmap2::Mmap,
+    /// The encrypted manifest S3 pushes.
+    pub encrypted_manifest_bytes: Vec<u8>,
+}
+
+/// Where [`IngestPipeline::resume_with`] gets the bytes it pushes.
+pub(crate) enum ResumeSource<'a> {
+    /// The original file: re-chunked (Public), or re-encrypted under the
+    /// `K_file` recovered from the owner's access entry (Private).
+    File(&'a Path),
+    /// A prepared Private upload, pushed as it is.
+    PreparedPrivate(PreparedPrivateUpload),
+}
+
+/// The Merkle tree over a manifest's chunk hashes, for per-chunk proofs.
+fn merkle_tree_of(manifest: &DataManifest) -> MerkleTree {
+    let leaves: Vec<blake3::Hash> = manifest
+        .chunks
+        .iter()
+        .map(|c| blake3::Hash::from(c.blake3_hash))
+        .collect();
+    let tree = MerkleTree::build(&leaves);
+    debug_assert_eq!(*tree.root().as_bytes(), manifest.merkle_root);
+    tree
+}
+
 /// Wraps-free Phase 4a/4d artifacts from running the Private
 /// encryption pipeline under a supplied `K_file`. Same shape as
 /// `PrivateEncrypted` but without `initial_access` (the chain
@@ -1145,16 +1215,12 @@ pub(crate) fn build_private_artifacts(
     path: &Path,
     k_file: &zeroize::Zeroizing<[u8; 32]>,
 ) -> Result<PrivateArtifacts> {
-    use std::io::Write;
-    use sum_crypto::{encrypt_chunk, encrypt_manifest};
-
     let in_file = std::fs::File::open(path)
         .map_err(|e| anyhow::anyhow!("private artifacts: open {path:?} failed: {e}"))?;
     let plaintext_meta = in_file
         .metadata()
         .map_err(|e| anyhow::anyhow!("private artifacts: stat {path:?} failed: {e}"))?;
-    let plaintext_len = plaintext_meta.len();
-    if plaintext_len == 0 {
+    if plaintext_meta.len() == 0 {
         anyhow::bail!("private artifacts: empty file is not supported");
     }
     let plaintext_mmap = unsafe {
@@ -1162,68 +1228,18 @@ pub(crate) fn build_private_artifacts(
             .map_err(|e| anyhow::anyhow!("private artifacts: mmap {path:?} failed: {e}"))?
     };
 
-    let file_hash = *blake3::hash(&plaintext_mmap).as_bytes();
-    let chunk_count_usize = (plaintext_len as usize).div_ceil(PRIVATE_PLAINTEXT_CHUNK_SIZE);
-    let chunk_count = u32::try_from(chunk_count_usize)
-        .map_err(|_| anyhow::anyhow!("private artifacts: chunk_count overflows u32"))?;
-
     let mut ciphertext_temp = tempfile::NamedTempFile::new()
         .map_err(|e| anyhow::anyhow!("private artifacts: tempfile create failed: {e}"))?;
-    let mut chunks = Vec::with_capacity(chunk_count as usize);
-    let mut leaves = Vec::with_capacity(chunk_count as usize);
-    let mut offset: u64 = 0;
-    let mut stored_total: u64 = 0;
-    {
+    let encrypted = {
         let mut writer = std::io::BufWriter::new(ciphertext_temp.as_file_mut());
-        for i in 0..chunk_count {
-            let start = (i as usize) * PRIVATE_PLAINTEXT_CHUNK_SIZE;
-            let end = std::cmp::min(start + PRIVATE_PLAINTEXT_CHUNK_SIZE, plaintext_len as usize);
-            let pt = &plaintext_mmap[start..end];
-            let pt_hash = *blake3::hash(pt).as_bytes();
-            let ct = encrypt_chunk(k_file, i, pt);
-            let ct_hash = blake3::hash(&ct);
-            let cid = cid_from_data(&ct);
-            writer.write_all(&ct).map_err(|e| {
-                anyhow::anyhow!("private artifacts: ciphertext tempfile write failed: {e}")
-            })?;
-            chunks.push(ChunkDescriptor {
-                chunk_index: i,
-                offset,
-                size: ct.len() as u64,
-                blake3_hash: *ct_hash.as_bytes(),
-                cid,
-                plaintext_blake3_hash: Some(pt_hash),
-            });
-            leaves.push(ct_hash);
-            offset = offset
-                .checked_add(ct.len() as u64)
-                .ok_or_else(|| anyhow::anyhow!("private artifacts: ciphertext offset overflow"))?;
-            stored_total = stored_total
-                .checked_add(ct.len() as u64)
-                .ok_or_else(|| anyhow::anyhow!("private artifacts: stored_total overflow"))?;
-        }
-        writer.flush().map_err(|e| {
-            anyhow::anyhow!("private artifacts: ciphertext tempfile flush failed: {e}")
-        })?;
-    }
-    drop(plaintext_mmap);
-
-    let tree = MerkleTree::build(&leaves);
-    let merkle_root = *tree.root().as_bytes();
-
-    let manifest = DataManifest {
-        file_name: file_name_from_path(path),
-        file_hash,
-        total_size_bytes: plaintext_len,
-        chunk_count,
-        merkle_root,
-        chunks,
+        encrypt_private_into(
+            &plaintext_mmap,
+            file_name_from_path(path),
+            k_file,
+            &mut writer,
+        )?
     };
-
-    let mut cbor = Vec::new();
-    ciborium::ser::into_writer(&manifest, &mut cbor)
-        .map_err(|e| anyhow::anyhow!("private artifacts: manifest CBOR encode failed: {e}"))?;
-    let encrypted_manifest_bytes = encrypt_manifest(k_file, &cbor);
+    drop(plaintext_mmap);
 
     let ciphertext_mmap = unsafe {
         memmap2::Mmap::map(ciphertext_temp.as_file())
@@ -1233,6 +1249,94 @@ pub(crate) fn build_private_artifacts(
     Ok(PrivateArtifacts {
         ciphertext_mmap,
         _ciphertext_temp: ciphertext_temp,
+        manifest: encrypted.manifest,
+        encrypted_manifest_bytes: encrypted.encrypted_manifest_bytes,
+        stored_size_bytes: encrypted.stored_size_bytes,
+    })
+}
+
+/// What [`encrypt_private_into`] produces besides the ciphertext.
+pub(crate) struct PrivateEncryption {
+    /// The plaintext-side manifest (see [`PrivateArtifacts`]).
+    pub manifest: DataManifest,
+    /// `manifest` as CBOR, encrypted under `K_file`: the bytes S3 pushes.
+    pub encrypted_manifest_bytes: Vec<u8>,
+    /// Total ciphertext length.
+    pub stored_size_bytes: u64,
+}
+
+/// Encrypt `plaintext` under `k_file` and write the ciphertext chunks, in
+/// order and contiguously, to `out`, which is flushed before this returns.
+/// The core of [`build_private_artifacts`]: the same inputs always give the
+/// same bytes. `file_name` is the manifest's `file_name`.
+///
+/// Empty plaintexts are rejected (see [`build_private_artifacts`]).
+pub(crate) fn encrypt_private_into(
+    plaintext: &[u8],
+    file_name: String,
+    k_file: &zeroize::Zeroizing<[u8; 32]>,
+    out: &mut impl std::io::Write,
+) -> Result<PrivateEncryption> {
+    use sum_crypto::{encrypt_chunk, encrypt_manifest};
+
+    let plaintext_len = plaintext.len();
+    if plaintext_len == 0 {
+        anyhow::bail!("private artifacts: empty file is not supported");
+    }
+    let file_hash = *blake3::hash(plaintext).as_bytes();
+    let chunk_count_usize = plaintext_len.div_ceil(PRIVATE_PLAINTEXT_CHUNK_SIZE);
+    let chunk_count = u32::try_from(chunk_count_usize)
+        .map_err(|_| anyhow::anyhow!("private artifacts: chunk_count overflows u32"))?;
+
+    let mut chunks = Vec::with_capacity(chunk_count as usize);
+    let mut leaves = Vec::with_capacity(chunk_count as usize);
+    let mut offset: u64 = 0;
+    let mut stored_total: u64 = 0;
+    for i in 0..chunk_count {
+        let start = (i as usize) * PRIVATE_PLAINTEXT_CHUNK_SIZE;
+        let end = std::cmp::min(start + PRIVATE_PLAINTEXT_CHUNK_SIZE, plaintext_len);
+        let pt = &plaintext[start..end];
+        let pt_hash = *blake3::hash(pt).as_bytes();
+        let ct = encrypt_chunk(k_file, i, pt);
+        let ct_hash = blake3::hash(&ct);
+        let cid = cid_from_data(&ct);
+        out.write_all(&ct)
+            .map_err(|e| anyhow::anyhow!("private artifacts: ciphertext write failed: {e}"))?;
+        chunks.push(ChunkDescriptor {
+            chunk_index: i,
+            offset,
+            size: ct.len() as u64,
+            blake3_hash: *ct_hash.as_bytes(),
+            cid,
+            plaintext_blake3_hash: Some(pt_hash),
+        });
+        leaves.push(ct_hash);
+        offset = offset
+            .checked_add(ct.len() as u64)
+            .ok_or_else(|| anyhow::anyhow!("private artifacts: ciphertext offset overflow"))?;
+        stored_total = stored_total
+            .checked_add(ct.len() as u64)
+            .ok_or_else(|| anyhow::anyhow!("private artifacts: stored_total overflow"))?;
+    }
+    out.flush()
+        .map_err(|e| anyhow::anyhow!("private artifacts: ciphertext flush failed: {e}"))?;
+
+    let tree = MerkleTree::build(&leaves);
+    let manifest = DataManifest {
+        file_name,
+        file_hash,
+        total_size_bytes: plaintext_len as u64,
+        chunk_count,
+        merkle_root: *tree.root().as_bytes(),
+        chunks,
+    };
+
+    let mut cbor = Vec::new();
+    ciborium::ser::into_writer(&manifest, &mut cbor)
+        .map_err(|e| anyhow::anyhow!("private artifacts: manifest CBOR encode failed: {e}"))?;
+    let encrypted_manifest_bytes = encrypt_manifest(k_file, &cbor);
+
+    Ok(PrivateEncryption {
         manifest,
         encrypted_manifest_bytes,
         stored_size_bytes: stored_total,
@@ -1249,7 +1353,6 @@ pub(crate) fn build_private_artifacts(
 /// `initial_access` entry whose decrypter has nothing to recover.
 fn encrypt_for_private(path: &Path, spec: &PrivateIngestSpec) -> Result<PrivateEncrypted> {
     use rand_core::{OsRng, RngCore};
-    use sum_crypto::wrap_for_recipient;
     use zeroize::Zeroizing;
 
     // Fresh K_file (locked decision #5: random via OsRng). Held in
@@ -1262,33 +1365,7 @@ fn encrypt_for_private(path: &Path, spec: &PrivateIngestSpec) -> Result<PrivateE
     OsRng.fill_bytes(&mut *k_file);
 
     let artifacts = build_private_artifacts(path, &k_file)?;
-
-    // Wrap K_file for the owner first, then each recipient. Owner is
-    // auto-added so "no recipients" still yields a usable file for the
-    // owner (locked decision #2).
-    let mut initial_access: Vec<AccessEntryV2Mirror> =
-        Vec::with_capacity(1 + spec.recipients.len());
-    let owner_bundle =
-        wrap_for_recipient(&k_file, &spec.owner_l1_address, &spec.owner_x25519_pubkey)
-            .map_err(|e| anyhow::anyhow!("private ingest: wrap K_file for owner failed: {e:?}"))?;
-    initial_access.push(AccessEntryV2Mirror {
-        address: spec.owner_l1_address,
-        encrypted_key_bundle: Some(Bundle80(owner_bundle)),
-        expires_at: None,
-    });
-    for r in &spec.recipients {
-        let bundle = wrap_for_recipient(&k_file, &r.l1_address, &r.x25519_pubkey).map_err(|e| {
-            anyhow::anyhow!(
-                "private ingest: wrap K_file for recipient 0x{} failed: {e:?}",
-                hex::encode(r.l1_address),
-            )
-        })?;
-        initial_access.push(AccessEntryV2Mirror {
-            address: r.l1_address,
-            encrypted_key_bundle: Some(Bundle80(bundle)),
-            expires_at: r.expires_at,
-        });
-    }
+    let initial_access = wrap_initial_access(&k_file, spec)?;
 
     // `k_file` is no longer needed; it goes out of scope at the end of
     // this function and `Zeroizing<[u8; 32]>` wipes the bytes on drop.
@@ -1301,6 +1378,42 @@ fn encrypt_for_private(path: &Path, spec: &PrivateIngestSpec) -> Result<PrivateE
         initial_access,
         stored_size_bytes: artifacts.stored_size_bytes,
     })
+}
+
+/// Wrap `k_file` for the owner first, then for each recipient in order: the
+/// `initial_access` of a Private registration. The owner is always added,
+/// so "no recipients" still gives a file the owner can read (locked
+/// decision #2).
+pub(crate) fn wrap_initial_access(
+    k_file: &zeroize::Zeroizing<[u8; 32]>,
+    spec: &PrivateIngestSpec,
+) -> Result<Vec<AccessEntryV2Mirror>> {
+    use sum_crypto::wrap_for_recipient;
+
+    let mut initial_access: Vec<AccessEntryV2Mirror> =
+        Vec::with_capacity(1 + spec.recipients.len());
+    let owner_bundle =
+        wrap_for_recipient(k_file, &spec.owner_l1_address, &spec.owner_x25519_pubkey)
+            .map_err(|e| anyhow::anyhow!("private ingest: wrap K_file for owner failed: {e:?}"))?;
+    initial_access.push(AccessEntryV2Mirror {
+        address: spec.owner_l1_address,
+        encrypted_key_bundle: Some(Bundle80(owner_bundle)),
+        expires_at: None,
+    });
+    for r in &spec.recipients {
+        let bundle = wrap_for_recipient(k_file, &r.l1_address, &r.x25519_pubkey).map_err(|e| {
+            anyhow::anyhow!(
+                "private ingest: wrap K_file for recipient 0x{} failed: {e:?}",
+                hex::encode(r.l1_address),
+            )
+        })?;
+        initial_access.push(AccessEntryV2Mirror {
+            address: r.l1_address,
+            encrypted_key_bundle: Some(Bundle80(bundle)),
+            expires_at: r.expires_at,
+        });
+    }
+    Ok(initial_access)
 }
 
 /// Best-effort filename helper for the manifest. Falls back to a
@@ -1767,7 +1880,60 @@ where
             _ciphertext_temp,
             ciphertext_mmap,
         } = encrypted;
+        let outcome = self
+            .run_private_upload(
+                PrivateUpload {
+                    manifest,
+                    ciphertext: &ciphertext_mmap,
+                    encrypted_manifest_bytes,
+                    initial_access,
+                    stored_size_bytes,
+                },
+                None,
+            )
+            .await;
+        // Hold the ciphertext mmap and tempfile until the pipeline is done;
+        // once dropped, the tempfile is unlinked.
+        drop(ciphertext_mmap);
+        drop(_ciphertext_temp);
+        outcome
+    }
+
+    /// S1a–S6 of a Private ingest, from ciphertext that is already
+    /// encrypted and access entries that are already wrapped: the part of
+    /// [`Self::run_private`] after encryption, shared with the publication
+    /// of a prepared Private directory ([`Self::publish_prepared`]). With a
+    /// `journal`, the upload's root must be the journal's, and each
+    /// transaction is recorded in the journal before it is broadcast.
+    pub(crate) async fn run_private_upload(
+        &self,
+        upload: PrivateUpload<'_>,
+        journal: Option<&PublishJournal>,
+    ) -> IngestOutcome {
+        let PrivateUpload {
+            manifest,
+            ciphertext: ciphertext_mmap,
+            encrypted_manifest_bytes,
+            initial_access,
+            stored_size_bytes,
+        } = upload;
         let merkle_root = manifest.merkle_root;
+
+        if let Some(journal) = journal
+            && merkle_root != journal.merkle_root()
+        {
+            let source = anyhow::anyhow!(
+                "publish: the ciphertext has root 0x{} but the prepared directory records \
+                 0x{}. Nothing was sent.",
+                hex::encode(merkle_root),
+                hex::encode(journal.merkle_root()),
+            );
+            return IngestOutcome::Failed {
+                stage: IngestStage::Register,
+                manifest: Some(manifest),
+                source,
+            };
+        }
 
         if manifest.chunk_count > self.params.max_chunk_count_per_file {
             return IngestOutcome::Failed {
@@ -1811,7 +1977,7 @@ where
                 stored_size_bytes,
                 1, // visibility = Private
                 initial_access,
-                None,
+                journal,
             )
             .await
         {
@@ -1871,7 +2037,7 @@ where
         let distinct_assigned = match self
             .s2_push_chunks(
                 &manifest,
-                &ciphertext_mmap,
+                ciphertext_mmap,
                 &tree,
                 &info,
                 &snapshot,
@@ -1946,27 +2112,21 @@ where
         };
 
         // ── S5 ─────────────────────────────────────────────────────
-        let (activate_tx_hash, activate_height) = match self.s5_activate(&merkle_root, None).await {
-            Ok(pair) => pair,
-            Err(e) => {
-                return IngestOutcome::PendingNeedsAction {
-                    merkle_root,
-                    manifest,
-                    failed_stage: IngestStage::Activate,
-                    last_coverage: Some(last_coverage),
-                    under_replicated_chunks: None,
-                    suggested: SuggestedAction::Resume,
-                    source: Some(e),
-                };
-            }
-        };
-
-        // Hold ciphertext mmap + tempfile alive until after S5 — once
-        // we return, both drop and the tempfile is unlinked. By this
-        // point the chain has activated the file and serving nodes
-        // hold the ciphertext.
-        drop(ciphertext_mmap);
-        drop(_ciphertext_temp);
+        let (activate_tx_hash, activate_height) =
+            match self.s5_activate(&merkle_root, journal).await {
+                Ok(pair) => pair,
+                Err(e) => {
+                    return IngestOutcome::PendingNeedsAction {
+                        merkle_root,
+                        manifest,
+                        failed_stage: IngestStage::Activate,
+                        last_coverage: Some(last_coverage),
+                        under_replicated_chunks: None,
+                        suggested: SuggestedAction::Resume,
+                        source: Some(e),
+                    };
+                }
+            };
 
         info!(
             root = %hex::encode(merkle_root),
@@ -2045,12 +2205,12 @@ where
         journal: Option<&PublishJournal>,
     ) -> Result<(String, u64)> {
         if let Some(journal) = journal {
-            let build = |nonce: u64| {
+            let build = |nonce: u64, fee: u128| {
                 build_register_file_pending_v2_tx(
                     &self.signing_key_seed,
                     self.params.chain_id,
                     nonce,
-                    self.params.fee_per_tx,
+                    fee,
                     manifest.merkle_root,
                     manifest.total_size_bytes,
                     stored_size_bytes,
@@ -2616,12 +2776,12 @@ where
         journal: Option<&PublishJournal>,
     ) -> Result<(String, u64)> {
         if let Some(journal) = journal {
-            let build = |nonce: u64| {
+            let build = |nonce: u64, fee: u128| {
                 build_activate_file_v2_tx(
                     &self.signing_key_seed,
                     self.params.chain_id,
                     nonce,
-                    self.params.fee_per_tx,
+                    fee,
                     *merkle_root,
                 )
             };
@@ -2672,15 +2832,20 @@ where
     // the wrong file for the recorded root. Never auto-recoverable.
 
     pub async fn resume(&self, merkle_root: [u8; 32], file_path: &Path) -> IngestOutcome {
-        self.resume_with(merkle_root, file_path, None).await
+        self.resume_with(merkle_root, ResumeSource::File(file_path), None)
+            .await
     }
 
     /// [`Self::resume`]. With a `journal` ([`Self::publish_prepared`]), the
-    /// activation is recorded in the journal before it is broadcast.
+    /// activation is recorded in the journal before it is broadcast. The
+    /// bytes to push come from `source`: the original file (re-chunked, or
+    /// for a Private file re-encrypted under the `K_file` recovered from
+    /// the owner's access entry), or a prepared Private upload, which is
+    /// pushed as it is.
     async fn resume_with(
         &self,
         merkle_root: [u8; 32],
-        file_path: &Path,
+        source: ResumeSource<'_>,
         journal: Option<&PublishJournal>,
     ) -> IngestOutcome {
         // ── R=0 preflight (#33) ────────────────────────────────────
@@ -2780,107 +2945,154 @@ where
             MerkleTree,
             Option<Vec<u8>>,
             Option<tempfile::NamedTempFile>,
-        ) = if info.visibility.is_private() {
-            // Owner-only gate. Reveals less than running through
-            // K_file recovery and unwrap-failing — we know up front
-            // that a non-owner cannot have a usable bundle here.
-            if info.owner != self.my_addr_base58 {
-                return IngestOutcome::Failed {
-                    stage: IngestStage::Register,
-                    manifest: None,
-                    source: anyhow::anyhow!(
-                        "resume (Private): operator {} is not the file owner ({}); \
-                         cannot recover K_file",
-                        self.my_addr_base58,
-                        info.owner
-                    ),
-                };
-            }
-            // Recover K_file from the owner's own access entry on
-            // chain. Uses the seed-page-only variant (no pagination)
-            // — Phase 4a's "owner-first" insertion guarantees the
-            // owner is in the first page of `info.access_list` for
-            // any reasonably-sized file.
-            let k_file = match crate::access::recover_k_file_from_seed_page(
-                &self.signing_key_seed,
-                self.my_addr,
-                &self.my_addr_base58,
-                &info,
-            ) {
-                Ok(k) => k,
-                Err(e) => {
+        ) = match source {
+            // A prepared Private upload: the ciphertext and the encrypted
+            // manifest as they were prepared. Nothing is re-encrypted.
+            ResumeSource::PreparedPrivate(upload) => {
+                if !info.visibility.is_private() {
                     return IngestOutcome::Failed {
                         stage: IngestStage::Register,
-                        manifest: None,
+                        manifest: Some(upload.manifest),
                         source: anyhow::anyhow!(
-                            "resume (Private): K_file recovery from owner bundle failed: {e}"
+                            "publish: 0x{} is registered on chain as Public, but this is a Private \
+                         preparation. Nothing was sent.",
+                            hex::encode(merkle_root)
                         ),
                     };
                 }
-            };
-            // Re-encrypt under the recovered K_file. Per-chunk
-            // (key, nonce) HKDF derivation is deterministic in
-            // `(K_file, chunk_index)`, so the ciphertext bytes —
-            // and hence the merkle root — are byte-identical to the
-            // original ingest.
-            let artifacts = match build_private_artifacts(file_path, &k_file) {
-                Ok(a) => a,
-                Err(e) => {
+                if info.owner != self.my_addr_base58 {
                     return IngestOutcome::Failed {
                         stage: IngestStage::Register,
-                        manifest: None,
-                        source: e.context(
-                            "resume (Private): re-encryption with recovered K_file failed",
+                        manifest: Some(upload.manifest),
+                        source: anyhow::anyhow!(
+                            "publish: 0x{} is registered on chain by {}, not by this account ({}). \
+                         Nothing was sent.",
+                            hex::encode(merkle_root),
+                            info.owner,
+                            self.my_addr_base58
                         ),
                     };
                 }
-            };
-            // Verify the recovered K_file reproduces the chain
-            // root. If not, the operator handed us the wrong file
-            // OR the chain row is corrupt — either way we refuse
-            // pre-S2.
-            if artifacts.manifest.merkle_root != merkle_root {
-                return IngestOutcome::RootMismatch {
-                    expected: merkle_root,
-                    actual: artifacts.manifest.merkle_root,
-                    manifest: artifacts.manifest,
-                };
-            }
-            let leaves: Vec<blake3::Hash> = artifacts
-                .manifest
-                .chunks
-                .iter()
-                .map(|c| blake3::Hash::from(c.blake3_hash))
-                .collect();
-            let tree = MerkleTree::build(&leaves);
-            debug_assert_eq!(*tree.root().as_bytes(), artifacts.manifest.merkle_root);
-            (
-                artifacts.manifest,
-                artifacts.ciphertext_mmap,
-                tree,
-                Some(artifacts.encrypted_manifest_bytes),
-                Some(artifacts._ciphertext_temp),
-            )
-        } else {
-            // Public path — existing behavior, unchanged.
-            let (m, mm, t) = match self.s0_chunk(file_path).await {
-                Ok(triple) => triple,
-                Err(e) => {
-                    return IngestOutcome::Failed {
-                        stage: IngestStage::Register,
-                        manifest: None,
-                        source: e,
+                if upload.manifest.merkle_root != merkle_root {
+                    return IngestOutcome::RootMismatch {
+                        expected: merkle_root,
+                        actual: upload.manifest.merkle_root,
+                        manifest: upload.manifest,
                     };
                 }
-            };
-            if m.merkle_root != merkle_root {
-                return IngestOutcome::RootMismatch {
-                    expected: merkle_root,
-                    actual: m.merkle_root,
-                    manifest: m,
-                };
+                let tree = merkle_tree_of(&upload.manifest);
+                (
+                    upload.manifest,
+                    upload.ciphertext,
+                    tree,
+                    Some(upload.encrypted_manifest_bytes),
+                    None,
+                )
             }
-            (m, mm, t, None, None)
+            ResumeSource::File(file_path) => {
+                if info.visibility.is_private() {
+                    // Owner-only gate. Reveals less than running through
+                    // K_file recovery and unwrap-failing — we know up front
+                    // that a non-owner cannot have a usable bundle here.
+                    if info.owner != self.my_addr_base58 {
+                        return IngestOutcome::Failed {
+                            stage: IngestStage::Register,
+                            manifest: None,
+                            source: anyhow::anyhow!(
+                                "resume (Private): operator {} is not the file owner ({}); \
+                         cannot recover K_file",
+                                self.my_addr_base58,
+                                info.owner
+                            ),
+                        };
+                    }
+                    // Recover K_file from the owner's own access entry on
+                    // chain. Uses the seed-page-only variant (no pagination)
+                    // — Phase 4a's "owner-first" insertion guarantees the
+                    // owner is in the first page of `info.access_list` for
+                    // any reasonably-sized file.
+                    let k_file = match crate::access::recover_k_file_from_seed_page(
+                        &self.signing_key_seed,
+                        self.my_addr,
+                        &self.my_addr_base58,
+                        &info,
+                    ) {
+                        Ok(k) => k,
+                        Err(e) => {
+                            return IngestOutcome::Failed {
+                                stage: IngestStage::Register,
+                                manifest: None,
+                                source: anyhow::anyhow!(
+                                    "resume (Private): K_file recovery from owner bundle failed: {e}"
+                                ),
+                            };
+                        }
+                    };
+                    // Re-encrypt under the recovered K_file. Per-chunk
+                    // (key, nonce) HKDF derivation is deterministic in
+                    // `(K_file, chunk_index)`, so the ciphertext bytes —
+                    // and hence the merkle root — are byte-identical to the
+                    // original ingest.
+                    let artifacts = match build_private_artifacts(file_path, &k_file) {
+                        Ok(a) => a,
+                        Err(e) => {
+                            return IngestOutcome::Failed {
+                                stage: IngestStage::Register,
+                                manifest: None,
+                                source: e.context(
+                                    "resume (Private): re-encryption with recovered K_file failed",
+                                ),
+                            };
+                        }
+                    };
+                    // Verify the recovered K_file reproduces the chain
+                    // root. If not, the operator handed us the wrong file
+                    // OR the chain row is corrupt — either way we refuse
+                    // pre-S2.
+                    if artifacts.manifest.merkle_root != merkle_root {
+                        return IngestOutcome::RootMismatch {
+                            expected: merkle_root,
+                            actual: artifacts.manifest.merkle_root,
+                            manifest: artifacts.manifest,
+                        };
+                    }
+                    let leaves: Vec<blake3::Hash> = artifacts
+                        .manifest
+                        .chunks
+                        .iter()
+                        .map(|c| blake3::Hash::from(c.blake3_hash))
+                        .collect();
+                    let tree = MerkleTree::build(&leaves);
+                    debug_assert_eq!(*tree.root().as_bytes(), artifacts.manifest.merkle_root);
+                    (
+                        artifacts.manifest,
+                        artifacts.ciphertext_mmap,
+                        tree,
+                        Some(artifacts.encrypted_manifest_bytes),
+                        Some(artifacts._ciphertext_temp),
+                    )
+                } else {
+                    // Public path — existing behavior, unchanged.
+                    let (m, mm, t) = match self.s0_chunk(file_path).await {
+                        Ok(triple) => triple,
+                        Err(e) => {
+                            return IngestOutcome::Failed {
+                                stage: IngestStage::Register,
+                                manifest: None,
+                                source: e,
+                            };
+                        }
+                    };
+                    if m.merkle_root != merkle_root {
+                        return IngestOutcome::RootMismatch {
+                            expected: merkle_root,
+                            actual: m.merkle_root,
+                            manifest: m,
+                        };
+                    }
+                    (m, mm, t, None, None)
+                }
+            }
         };
 
         if info.lifecycle.is_active() {

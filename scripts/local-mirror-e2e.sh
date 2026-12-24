@@ -19,7 +19,9 @@
 #   3. builds the images from that commit and brings all five validators up;
 #   4. writes SNIP's role seed files from the devnet's funded roles into a
 #      0700 temporary directory outside both repositories;
-#   5. runs the read-only smoke, then `make e2e-mirror`;
+#   5. runs the read-only smoke, then `make e2e-mirror` (or, with
+#      SNIP_E2E_FILTER set, only the local-mirror scenarios whose names
+#      contain it, e.g. `offline_publication::`);
 #   6. always tears the devnet down (`down -v`) and deletes devnet/ and the
 #      seed files. Container logs are printed only on failure.
 #
@@ -166,8 +168,15 @@ suite=0
 # Scenario 13 removes an archive from the active set, so it never runs inside
 # the shared suite: the suite runs with the opt-in unset, then scenario 13
 # runs alone, last, with its own time limit.
-env -u SNIP_E2E_REASSIGNMENT SNIP_E2E_RPC_URL="$RPC" SNIP_E2E_KEYS_DIR="$KEYS_DIR" \
-    make e2e-mirror || suite=$?
+if [ -n "${SNIP_E2E_FILTER:-}" ]; then
+    echo "   (only the scenarios matching '$SNIP_E2E_FILTER')"
+    env -u SNIP_E2E_REASSIGNMENT SNIP_E2E_RPC_URL="$RPC" SNIP_E2E_KEYS_DIR="$KEYS_DIR" \
+        cargo test -p sum-node --test e2e_mirror -- --ignored --test-threads=1 \
+        "$SNIP_E2E_FILTER" --nocapture || suite=$?
+else
+    env -u SNIP_E2E_REASSIGNMENT SNIP_E2E_RPC_URL="$RPC" SNIP_E2E_KEYS_DIR="$KEYS_DIR" \
+        make e2e-mirror || suite=$?
+fi
 if [ "${SNIP_E2E_REASSIGNMENT:-0}" = 1 ]; then
     # Runs whatever the shared suite's result, so its own evidence is always
     # produced; the job still fails if either part failed.

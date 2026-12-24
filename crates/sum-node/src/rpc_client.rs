@@ -10,7 +10,8 @@ use tracing::debug;
 
 use sum_types::rpc_types::{
     AssignmentCoverageV2, BlockHeadInfo, BlockHeightInfo, ChainParamsInfo, ChallengeInfo,
-    NodeRecordInfo, StorageBuildResponse, StorageFileInfo, StorageFileInfoV2, TxStatusV2,
+    NodeRecordInfo, StorageBuildResponse, StorageFileInfo, StorageFileInfoV2, TransactionInfoV2,
+    TxStatusV2,
 };
 
 /// JSON-RPC client connected to a SUM Chain L1 node.
@@ -131,6 +132,13 @@ impl L1RpcClient {
     pub async fn send_raw_transaction(&self, hex: &str) -> Result<String> {
         let raw: Value = self.call("send_raw_transaction", json!([hex])).await?;
         extract_tx_hash(&raw)
+    }
+
+    /// `get_transaction` — the transaction with this hash from the chain's
+    /// store or the node's mempool; `Ok(None)` (JSON `null`) if the node
+    /// has neither. Only the fields in [`TransactionInfoV2`] are read.
+    pub async fn get_transaction(&self, tx_hash: &str) -> Result<Option<TransactionInfoV2>> {
+        self.call("get_transaction", json!([tx_hash])).await
     }
 
     /// Get the current nonce for an account.

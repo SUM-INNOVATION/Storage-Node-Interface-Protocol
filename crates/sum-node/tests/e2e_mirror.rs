@@ -30,6 +30,11 @@
 //!  13. reassignment_refetch_restores_public_coverage — opt-in with
 //!      `SNIP_E2E_REASSIGNMENT=1` on a devnet with archive reassignment
 //!      enabled (the pinned synthetic devnet keeps it dormant)
+//!  14–17. offline_publication::* — SNIP #57 prepare offline, publish
+//!      later: Public and Private, kills before and after broadcast,
+//!      restart in a new process, fees debited once, Private decryption by
+//!      owner and recipient, and the audited recovery of a record whose
+//!      nonce another transaction used
 //!
 //! Scenario 12 (archive restart) is deferred to its own follow-up
 //! commit — process-lifecycle / port-reuse / store-reload concerns
@@ -2117,5 +2122,664 @@ mod archive_store_isolation {
             store_dir_arg(&args),
             Some(dir.path().display().to_string()).as_deref()
         );
+    }
+}
+
+/// Scenarios 14–17: SNIP #57 offline preparation and publication on the
+/// real path (production `sum-node` binary, real archives, real chain).
+///
+/// A publication is stopped at an exact point by running it in this
+/// process over an RPC client that stops there, the way a killed process
+/// stops: the future is dropped and its network shut down, and nothing
+/// after that point runs. The restart is a new `sum-node publish` process
+/// reading the same directory. Every scenario checks the owner's balance
+/// and nonce on chain: exactly one registration and one activation are
+/// paid for, and publishing a published directory sends nothing.
+///
+/// Run alone with `SNIP_E2E_FILTER=offline_publication::` (see
+/// `scripts/local-mirror-e2e.sh`).
+mod offline_publication {
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use async_trait::async_trait;
+    use sum_net::{SumNet, identity};
+    use sum_node::assignment_attestor::AttestorRpc;
+    use sum_node::client::{Prepared, PreparedPrivate};
+    use sum_node::ingest_v2::{
+        IngestOutcome, IngestParams, IngestParamsDefaults, IngestPipeline, MapPeerResolver,
+        V2IngestRpc,
+    };
+    use sum_node::push_validator::V2RpcClient;
+    use sum_node::tx_wait::TxStatusSource;
+    use sum_types::config::NetConfig;
+    use sum_types::rpc_types::{
+        AssignmentCoverageV2, BlockHeightInfo, NodeRecordInfo, StorageFileInfoV2,
+        TransactionInfoV2, TxStatusV2,
+    };
+    use sumchain_wire::storage_metadata::StorageMetadataOperationV2;
+    use sumchain_wire::transaction::{SignedTransaction, TxInner, TxPayload};
+
+    use super::common::read_e2e_seed;
+    use super::*;
+
+    /// Which lifecycle transaction a stop point names.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Tx {
+        Register,
+        Activate,
+    }
+
+    /// Where an in-process publication stops.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum StopAt {
+        /// The transaction is signed and recorded in the journal; the node
+        /// never receives it.
+        BeforeBroadcast(Tx),
+        /// The node accepted the transaction; its confirmation is never
+        /// read.
+        AfterBroadcast(Tx),
+    }
+
+    /// `L1RpcClient`, stopping for good at `stop`.
+    struct Stopping {
+        inner: L1RpcClient,
+        stop: StopAt,
+        hit: AtomicBool,
+        stopped: tokio::sync::Notify,
+    }
+
+    impl Stopping {
+        async fn halt<T>(&self) -> T {
+            self.hit.store(true, Ordering::SeqCst);
+            self.stopped.notify_one();
+            std::future::pending().await
+        }
+    }
+
+    fn tx_of(hex: &str) -> Option<Tx> {
+        let signed = SignedTransaction::from_hex(hex).ok()?;
+        let TxInner::V2(tx) = &signed.inner else {
+            return None;
+        };
+        let TxPayload::StorageMetadataV2(d) = &tx.payload else {
+            return None;
+        };
+        match d.operation {
+            StorageMetadataOperationV2::RegisterFilePendingV2 { .. } => Some(Tx::Register),
+            StorageMetadataOperationV2::ActivateFileV2 { .. } => Some(Tx::Activate),
+            _ => None,
+        }
+    }
+
+    #[async_trait]
+    impl TxStatusSource for Stopping {
+        async fn get_transaction_status(&self, tx_hash: &str) -> anyhow::Result<TxStatusV2> {
+            self.inner.chain_get_transaction_status(tx_hash).await
+        }
+    }
+
+    #[async_trait]
+    impl AttestorRpc for Stopping {
+        async fn send_raw_transaction(&self, hex: &str) -> anyhow::Result<String> {
+            let tx = tx_of(hex);
+            if self.hit.load(Ordering::SeqCst) {
+                return self.halt().await;
+            }
+            match (self.stop, tx) {
+                (StopAt::BeforeBroadcast(at), Some(t)) if at == t => self.halt().await,
+                (StopAt::AfterBroadcast(at), Some(t)) if at == t => {
+                    let hash = self.inner.send_raw_transaction(hex).await?;
+                    eprintln!("e2e: stopping after the node accepted {t:?} {hash}");
+                    self.halt().await
+                }
+                _ => self.inner.send_raw_transaction(hex).await,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl V2RpcClient for Stopping {
+        async fn storage_get_file_info_v2(
+            &self,
+            root_hex: &str,
+        ) -> anyhow::Result<Option<StorageFileInfoV2>> {
+            V2RpcClient::storage_get_file_info_v2(&self.inner, root_hex).await
+        }
+
+        async fn storage_get_active_nodes_at_height(
+            &self,
+            height: u64,
+        ) -> anyhow::Result<Vec<NodeRecordInfo>> {
+            V2RpcClient::storage_get_active_nodes_at_height(&self.inner, height).await
+        }
+
+        async fn latest_assignment_epoch(&self, root_hex: &str) -> anyhow::Result<Option<u64>> {
+            V2RpcClient::latest_assignment_epoch(&self.inner, root_hex).await
+        }
+    }
+
+    #[async_trait]
+    impl V2IngestRpc for Stopping {
+        async fn storage_get_assignment_coverage_v2(
+            &self,
+            root_hex: &str,
+            missing_offset: Option<u32>,
+            missing_limit: Option<u32>,
+        ) -> anyhow::Result<Option<AssignmentCoverageV2>> {
+            V2IngestRpc::storage_get_assignment_coverage_v2(
+                &self.inner,
+                root_hex,
+                missing_offset,
+                missing_limit,
+            )
+            .await
+        }
+
+        async fn chain_get_block_height(&self) -> anyhow::Result<BlockHeightInfo> {
+            self.inner.chain_get_block_height().await
+        }
+
+        async fn get_nonce(&self, addr: &str) -> anyhow::Result<u64> {
+            self.inner.get_nonce(addr).await
+        }
+
+        async fn get_transaction_info(
+            &self,
+            tx_hash: &str,
+        ) -> anyhow::Result<Option<TransactionInfoV2>> {
+            self.inner.get_transaction(tx_hash).await
+        }
+    }
+
+    /// Publish `dir` in this process as `role`, stopped at `stop`. `None`
+    /// when it stopped there.
+    async fn publish_stopped(dir: &Path, role: &str, stop: StopAt) -> Option<IngestOutcome> {
+        let seed = read_e2e_seed(role);
+        let rpc = Arc::new(Stopping {
+            inner: L1RpcClient::new(e2e_rpc_url()),
+            stop,
+            hit: AtomicBool::new(false),
+            stopped: tokio::sync::Notify::new(),
+        });
+        let params = IngestParams::from_chain_params(
+            &rpc.inner
+                .chain_get_chain_params()
+                .await
+                .expect("chain params"),
+            IngestParamsDefaults::default(),
+        );
+        let keypair = identity::keypair_from_seed(&seed).expect("keypair");
+        let addr = identity::l1_address_from_keypair(&keypair);
+        let net = Arc::new(
+            SumNet::new(NetConfig::default(), keypair)
+                .await
+                .expect("in-process swarm"),
+        );
+        let pipeline = IngestPipeline::new(
+            rpc.clone(),
+            net.clone(),
+            Arc::new(MapPeerResolver::new()),
+            seed,
+            addr,
+            params,
+        );
+        let outcome = tokio::time::timeout(Duration::from_secs(600), async {
+            tokio::select! {
+                biased;
+                () = rpc.stopped.notified() => None,
+                outcome = pipeline.publish_prepared(dir) => Some(outcome),
+            }
+        })
+        .await
+        .expect("the in-process publication neither finished nor stopped");
+        drop(pipeline);
+        let _ = net.shutdown().await;
+        outcome
+    }
+
+    /// `sum-node publish <dir>` as `role`, in a new process.
+    fn publish_cli(dir: &Path, role: &str) -> std::process::Output {
+        spawn_bin(
+            "sum-node",
+            &[
+                "--key-file",
+                role_seed_path(role).to_str().unwrap(),
+                "--rpc-url",
+                &e2e_rpc_url(),
+                "--chain-id",
+                "1337",
+                "publish",
+                dir.to_str().unwrap(),
+            ],
+            &[],
+        )
+    }
+
+    fn stdout_line(out: &std::process::Output, key: &str) -> Option<String> {
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .find_map(|l| l.strip_prefix(key).map(|v| v.trim().to_string()))
+    }
+
+    fn assert_active(out: &std::process::Output, what: &str) {
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{what}: stdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            stdout_line(out, "lifecycle:").as_deref(),
+            Some("Active"),
+            "{what}"
+        );
+    }
+
+    async fn balance_of(rpc: &L1RpcClient, addr: &str) -> u128 {
+        rpc.call_public::<serde_json::Value>("get_balance", serde_json::json!([addr]))
+            .await
+            .expect("get_balance")
+            .as_str()
+            .expect("balance string")
+            .parse()
+            .expect("balance")
+    }
+
+    /// The owner's balance and nonce.
+    async fn account(rpc: &L1RpcClient, addr: &str) -> (u128, u64) {
+        (
+            balance_of(rpc, addr).await,
+            rpc.get_nonce(addr).await.expect("get_nonce"),
+        )
+    }
+
+    async fn min_fee(rpc: &L1RpcClient) -> u128 {
+        rpc.chain_get_chain_params()
+            .await
+            .expect("chain params")
+            .min_fee
+    }
+
+    fn prepare_cli(args: &[&str]) -> [u8; 32] {
+        let out = spawn_bin("sum-node", args, &[]);
+        assert!(
+            out.status.success(),
+            "prepare-offline failed: stdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        parse_merkle_root_line(&String::from_utf8_lossy(&out.stdout))
+            .expect("prepare-offline prints merkle_root:")
+    }
+
+    fn journal_files(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir.join("journal"))
+            .expect("journal")
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| !n.starts_with('.'))
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// The hash of a journal record.
+    fn recorded_hash(dir: &Path, name: &str) -> String {
+        let rec: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("journal").join(name)).unwrap())
+                .unwrap();
+        rec["tx_hash"].as_str().unwrap().to_string()
+    }
+
+    async fn wait_active(rpc: &L1RpcClient, root: &[u8; 32]) {
+        let root_hex = format!("0x{}", hex::encode(root));
+        let what = format!("{root_hex} Active");
+        let root_ref = root_hex.as_str();
+        wait_for(&what, chain_effect_budget(), move || async move {
+            match rpc.storage_get_file_info_v2(root_ref, None, None).await {
+                Ok(Some(info)) if info.lifecycle.is_active() => Ok(()),
+                other => Err(format!("{other:?}")),
+            }
+        })
+        .await;
+    }
+
+    fn download_cli(root: &[u8; 32], role: &str) -> Vec<u8> {
+        let out_dir = tempfile::tempdir().expect("download dir");
+        let out_path = out_dir.path().join("recovered.bin");
+        let out = spawn_bin(
+            "sum-node",
+            &[
+                "--key-file",
+                role_seed_path(role).to_str().unwrap(),
+                "--rpc-url",
+                &e2e_rpc_url(),
+                "--chain-id",
+                "1337",
+                "download",
+                &format!("0x{}", hex::encode(root)),
+                "--output",
+                out_path.to_str().unwrap(),
+            ],
+            &[],
+        );
+        assert!(
+            out.status.success(),
+            "download as {role} failed: stderr={}\nstdout={}",
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout)
+        );
+        std::fs::read(&out_path).expect("downloaded file")
+    }
+
+    /// Publishing a published directory: exit 0, nothing sent, nothing paid.
+    async fn assert_publish_again_sends_nothing(rpc: &L1RpcClient, dir: &Path, owner: &str) {
+        let before = account(rpc, owner).await;
+        let journal = journal_files(dir);
+        assert_active(&publish_cli(dir, "owner"), "publish again");
+        // Give anything that might have been sent time to land.
+        tokio::time::sleep(Duration::from_secs(2 * E2E_FINALITY_BUDGET_SECS / 3)).await;
+        assert_eq!(
+            account(rpc, owner).await,
+            before,
+            "publish again paid or used a nonce"
+        );
+        assert_eq!(journal_files(dir), journal, "publish again wrote a record");
+    }
+
+    // ── 14. Public: a kill before broadcast, then a restart ─────────────────
+
+    #[ignore]
+    #[tokio::test]
+    async fn public_kill_before_broadcast_then_restart_pays_once() {
+        let rpc = setup().await;
+        funded_or_skip(&rpc, "owner").await;
+        let (_archives, _archive_dirs) = spawn_archive_fleet(&rpc).await;
+        let owner = role_address("owner");
+        let fee = min_fee(&rpc).await;
+
+        let plaintext =
+            unique_plaintext("offline_public_kill_before_broadcast", 2 * 1_048_576 + 1234);
+        let (pt_dir, pt_path) = write_test_plaintext(&plaintext);
+        let dir = pt_dir.path().join("prepared");
+        let args = [
+            "prepare-offline",
+            pt_path.to_str().unwrap(),
+            "--out",
+            dir.to_str().unwrap(),
+        ];
+        let root = prepare_cli(&args);
+        // Deterministic: preparing again gives the same directory.
+        assert_eq!(prepare_cli(&args), root);
+
+        let before = account(&rpc, &owner).await;
+        let stopped = publish_stopped(&dir, "owner", StopAt::BeforeBroadcast(Tx::Register)).await;
+        assert!(stopped.is_none(), "{stopped:?}");
+        assert_eq!(journal_files(&dir), ["register.json"]);
+        let recorded = recorded_hash(&dir, "register.json");
+        assert!(
+            rpc.get_transaction(&recorded).await.unwrap().is_none(),
+            "the stopped registration reached the node"
+        );
+        assert_eq!(
+            account(&rpc, &owner).await,
+            before,
+            "nothing paid before the restart"
+        );
+
+        // Restart: a new process sends the recorded bytes and finishes.
+        assert_active(&publish_cli(&dir, "owner"), "publish after the kill");
+        wait_active(&rpc, &root).await;
+        let after = account(&rpc, &owner).await;
+        assert_eq!(
+            after.1,
+            before.1 + 2,
+            "nonce: one registration, one activation"
+        );
+        assert_eq!(before.0 - after.0, 2 * fee, "fees: debited exactly twice");
+        assert_eq!(journal_files(&dir), ["activate.json", "register.json"]);
+        let info = rpc
+            .get_transaction(&recorded)
+            .await
+            .unwrap()
+            .expect("registered");
+        assert_eq!(info.nonce, before.1, "the registration is the recorded one");
+
+        assert_publish_again_sends_nothing(&rpc, &dir, &owner).await;
+        assert_eq!(download_cli(&root, "recipient"), plaintext);
+    }
+
+    // ── 15. Public: kills after broadcast and before broadcast ──────────────
+
+    #[ignore]
+    #[tokio::test]
+    async fn public_kills_around_both_transactions_then_restart_pays_once() {
+        let rpc = setup().await;
+        funded_or_skip(&rpc, "owner").await;
+        let (_archives, _archive_dirs) = spawn_archive_fleet(&rpc).await;
+        let owner = role_address("owner");
+        let fee = min_fee(&rpc).await;
+
+        let plaintext = unique_plaintext("offline_public_kills_around_both", 2 * 1_048_576 + 77);
+        let (pt_dir, pt_path) = write_test_plaintext(&plaintext);
+        let dir = pt_dir.path().join("prepared");
+        let root = prepare_cli(&[
+            "prepare-offline",
+            pt_path.to_str().unwrap(),
+            "--out",
+            dir.to_str().unwrap(),
+        ]);
+        let before = account(&rpc, &owner).await;
+
+        // 1. The registration reaches the node; its confirmation is never
+        //    read.
+        let stopped = publish_stopped(&dir, "owner", StopAt::AfterBroadcast(Tx::Register)).await;
+        assert!(stopped.is_none(), "{stopped:?}");
+        let register = recorded_hash(&dir, "register.json");
+        await_tx_finality(&rpc, &register).await;
+        // 2. A restart resumes the Pending file and stops with the
+        //    activation signed and recorded, never sent.
+        let stopped = publish_stopped(&dir, "owner", StopAt::BeforeBroadcast(Tx::Activate)).await;
+        assert!(stopped.is_none(), "{stopped:?}");
+        let activate = recorded_hash(&dir, "activate.json");
+        assert!(rpc.get_transaction(&activate).await.unwrap().is_none());
+        // 3. A third run, a new process, sends the recorded activation.
+        assert_active(&publish_cli(&dir, "owner"), "publish after two kills");
+        wait_active(&rpc, &root).await;
+        let after = account(&rpc, &owner).await;
+        assert_eq!(after.1, before.1 + 2, "nonce");
+        assert_eq!(before.0 - after.0, 2 * fee, "fees: debited exactly twice");
+        assert_eq!(journal_files(&dir), ["activate.json", "register.json"]);
+        await_tx_finality(&rpc, &activate).await;
+
+        assert_publish_again_sends_nothing(&rpc, &dir, &owner).await;
+        assert_eq!(download_cli(&root, "recipient"), plaintext);
+    }
+
+    // ── 16. Private: prepared encrypted, killed, restarted, decrypted ───────
+
+    #[ignore]
+    #[tokio::test]
+    async fn private_kill_after_broadcast_then_restart_decrypts_for_owner_and_recipient() {
+        let rpc = setup().await;
+        funded_or_skip(&rpc, "owner").await;
+        ensure_encryption_key_registered(&rpc, "owner").await;
+        ensure_encryption_key_registered(&rpc, "recipient").await;
+        let (_archives, _archive_dirs) = spawn_archive_fleet(&rpc).await;
+        let owner = role_address("owner");
+        let fee = min_fee(&rpc).await;
+
+        let plaintext =
+            unique_plaintext("offline_private_kill_after_broadcast", 2 * 1_048_576 + 555);
+        let (pt_dir, pt_path) = write_test_plaintext(&plaintext);
+        let dir = pt_dir.path().join("prepared");
+        let recipient_key =
+            sum_crypto::x25519_keypair_from_ed25519_seed(&read_e2e_seed("recipient")).1;
+        let recipient = format!(
+            "{}:{}",
+            role_address("recipient"),
+            hex::encode(recipient_key)
+        );
+        // The owner's public keys are derived from its key file; the
+        // recipient's are given.
+        let root = prepare_cli(&[
+            "--key-file",
+            role_seed_path("owner").to_str().unwrap(),
+            "prepare-offline",
+            pt_path.to_str().unwrap(),
+            "--out",
+            dir.to_str().unwrap(),
+            "--visibility",
+            "private",
+            "--recipient",
+            &recipient,
+        ]);
+        let prepared = PreparedPrivate::open(&dir).expect("a Private preparation");
+        assert_eq!(prepared.merkle_root(), root);
+        // No plaintext and no key on disk.
+        let owner_seed = read_e2e_seed("owner");
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let bytes = std::fs::read(entry.unwrap().path()).unwrap();
+            for offset in [0, 1_048_576, plaintext.len() - 64] {
+                assert!(
+                    !bytes
+                        .windows(64)
+                        .any(|w| w == &plaintext[offset..offset + 64]),
+                    "plaintext in the prepared directory"
+                );
+            }
+            assert!(!bytes.windows(32).any(|w| w == owner_seed), "a key on disk");
+        }
+
+        let before = account(&rpc, &owner).await;
+        let stopped = publish_stopped(&dir, "owner", StopAt::AfterBroadcast(Tx::Register)).await;
+        assert!(stopped.is_none(), "{stopped:?}");
+        await_tx_finality(&rpc, &recorded_hash(&dir, "register.json")).await;
+        // The restart resumes the Pending file from the stored ciphertext.
+        assert_active(&publish_cli(&dir, "owner"), "publish after the kill");
+        wait_active(&rpc, &root).await;
+        let after = account(&rpc, &owner).await;
+        assert_eq!(after.1, before.1 + 2, "nonce");
+        assert_eq!(before.0 - after.0, 2 * fee, "fees: debited exactly twice");
+        let info = rpc
+            .storage_get_file_info_v2(&format!("0x{}", hex::encode(root)), None, None)
+            .await
+            .unwrap()
+            .expect("row");
+        assert!(info.visibility.is_private());
+        assert_eq!(info.access_list.len(), 2);
+
+        assert_publish_again_sends_nothing(&rpc, &dir, &owner).await;
+        assert_eq!(download_cli(&root, "owner"), plaintext, "owner download");
+        assert_eq!(
+            download_cli(&root, "recipient"),
+            plaintext,
+            "recipient download"
+        );
+    }
+
+    // ── 17. Recovery: a record whose nonce another transaction used ─────────
+
+    #[ignore]
+    #[tokio::test]
+    async fn recovery_sets_aside_a_record_whose_nonce_another_transaction_used() {
+        let rpc = setup().await;
+        funded_or_skip(&rpc, "owner").await;
+        let (_archives, _archive_dirs) = spawn_archive_fleet(&rpc).await;
+        let owner = role_address("owner");
+        let fee = min_fee(&rpc).await;
+        let chain_id = rpc.chain_get_chain_params().await.unwrap().chain_id;
+
+        let plaintext = unique_plaintext("offline_recovery_nonce_used", 1_048_576 + 9);
+        let (pt_dir, pt_path) = write_test_plaintext(&plaintext);
+        let dir = pt_dir.path().join("prepared");
+        let root = prepare_cli(&[
+            "prepare-offline",
+            pt_path.to_str().unwrap(),
+            "--out",
+            dir.to_str().unwrap(),
+        ]);
+        let before = account(&rpc, &owner).await;
+        let stopped = publish_stopped(&dir, "owner", StopAt::BeforeBroadcast(Tx::Register)).await;
+        assert!(stopped.is_none(), "{stopped:?}");
+        let stuck = recorded_hash(&dir, "register.json");
+
+        // Another transaction of the owner uses the recorded nonce.
+        let seed = read_e2e_seed("owner");
+        let key = sum_crypto::x25519_keypair_from_ed25519_seed(&seed).1;
+        let other_hex = sum_node::tx_builder::build_register_encryption_key_tx(
+            &seed, chain_id, before.1, fee, key,
+        )
+        .unwrap();
+        let other = rpc.send_raw_transaction(&other_hex).await.unwrap();
+        await_tx_finality(&rpc, &other).await;
+
+        let recover = |witness: Option<&str>| {
+            let mut args = vec![
+                "--key-file".to_string(),
+                role_seed_path("owner").display().to_string(),
+                "--rpc-url".to_string(),
+                e2e_rpc_url(),
+                "--chain-id".to_string(),
+                "1337".to_string(),
+                "publish-recover".to_string(),
+                dir.display().to_string(),
+                "--kind".to_string(),
+                "register".to_string(),
+            ];
+            if let Some(w) = witness {
+                args.push("--witness".to_string());
+                args.push(w.to_string());
+            }
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            spawn_bin("sum-node", &refs, &[])
+        };
+        // Not finding the recorded transaction is not enough.
+        let out = recover(None);
+        assert_eq!(out.status.code(), Some(3), "{out:?}");
+        assert_eq!(stdout_line(&out, "verdict:").as_deref(), Some("refused"));
+        assert_eq!(journal_files(&dir), ["register.json"]);
+        // The transaction that used the nonce is.
+        let out = recover(Some(&other));
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert_eq!(stdout_line(&out, "verdict:").as_deref(), Some("set_aside"));
+        assert_eq!(stdout_line(&out, "rule:").as_deref(), Some("witness"));
+        assert_eq!(
+            journal_files(&dir),
+            ["register.json", "register.set-aside-0.json"]
+        );
+
+        // Exactly one new registration, at the next nonce.
+        assert_active(&publish_cli(&dir, "owner"), "publish after recovery");
+        wait_active(&rpc, &root).await;
+        let after = account(&rpc, &owner).await;
+        assert_eq!(
+            after.1,
+            before.1 + 3,
+            "nonce: the other tx, one registration, one activation"
+        );
+        assert_eq!(
+            before.0 - after.0,
+            3 * fee,
+            "fees: the other tx and two lifecycle txs"
+        );
+        assert_eq!(
+            journal_files(&dir),
+            [
+                "activate.json",
+                "register.1.json",
+                "register.json",
+                "register.set-aside-0.json"
+            ]
+        );
+        assert!(
+            rpc.get_transaction(&stuck).await.unwrap().is_none(),
+            "the set-aside registration was never sent"
+        );
+        assert_publish_again_sends_nothing(&rpc, &dir, &owner).await;
+        assert!(Prepared::open(&dir).is_ok());
+        assert_eq!(download_cli(&root, "recipient"), plaintext);
     }
 }

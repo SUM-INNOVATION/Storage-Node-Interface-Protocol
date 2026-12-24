@@ -388,6 +388,26 @@ pub enum TxStatusV2 {
     Dropped,
 }
 
+/// The fields SNIP reads from `get_transaction`: a transaction from the
+/// chain's store, or from the answering node's mempool (then
+/// `block_height` is `None`). The chain sends more fields; they are
+/// ignored. `Ok(None)` (JSON `null`) means the node has neither.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TransactionInfoV2 {
+    /// 0x-prefixed transaction hash.
+    pub hash: String,
+    /// Sender's L1 address in base58.
+    pub from: String,
+    /// The sender nonce the transaction was signed with.
+    pub nonce: u64,
+    /// Chain id the transaction was signed for.
+    pub chain_id: u64,
+    /// Height of the block that includes it; `None` while it is only in a
+    /// mempool.
+    #[serde(default)]
+    pub block_height: Option<u64>,
+}
+
 /// Per-archive coverage summary inside `AssignmentCoverageV2`.
 ///
 /// `attested_count` is a popcount over the archive's attestation
